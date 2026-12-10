@@ -66,6 +66,8 @@ declare module 'claude-code' {
       isTerminal: boolean
       /** When the person last closed the panel by hand, ms since the epoch; 0 for never. */
       closedAt: number
+      /** Whether the side panel is open and placed, as the plugin last saw it. */
+      isPanelOpen: boolean
       /** The response profiles, as the shared board last had them, by name. */
       profiles: Shaped<Record<string, string>>
       /** The profile this chat follows; empty for the default one. */

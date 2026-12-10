@@ -81,6 +81,11 @@ const engine = (on: On, surface: Surface = 'desktop') => {
 
     return { value: { isPlaced: true } }
   })
+  on('ui.close', () => {
+    world.isOpen = false
+
+    return { value: undefined }
+  })
   on('ui.panes', () => ({
     value: world.isOpen ? [{ id: 'presence', title: 'Presence', isShown: true, isFocused: false, isPlaced: true }] : [],
   }))
@@ -321,7 +326,8 @@ test('on a narrow screen the label shortens its titles', async ($, on) => {
   const phone = await $.ui.mount({ ...BAND, surface: 'mobile', props: { ...BAND.props, bodyColumns: 40 } })
   expect(await titleOf(phone)).toContain('Presence: Here')
   expect(String((await phone.find({ key: 'band-responses' }))?.props.label)).toContain('Response: Default')
-  expect((await phone.find({ key: 'band-panel' }))?.props.label).toBe('Panel')
+  // The panel opened with the chat, so the short button closes it.
+  expect((await phone.find({ key: 'band-panel' }))?.props.label).toBe('Close')
   await phone.unmount()
 })
 
@@ -335,10 +341,19 @@ test('the desktop app opens the panel by itself, and the label opens it in one c
   await $.session.attach({ surface: 'desktop', clientId: 'app-2' } as never)
   expect(world.opened).toEqual(['presence'])
 
-  // The label's Open panel button is the person's own ask: it always opens (and raises) it.
+  // The label's button closes the open panel, and it then stays closed in this chat...
   const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await band.find({ key: 'band-panel' }))?.props.label).toBe('Close panel')
+  await band.press({ key: 'band-panel' })
+  expect(world.isOpen).toBe(false)
+  expect((await band.find({ key: 'band-panel' }))?.props.label).toBe('Open panel')
+  await $.prompt.submit({ text: 'Next.', origin: { kind: 'composer' } } as never)
+  expect(world.opened).toEqual(['presence'])
+
+  // ...until the same button opens it again.
   await band.press({ key: 'band-panel' })
   expect(world.opened).toEqual(['presence', 'presence'])
+  expect((await band.find({ key: 'band-panel' }))?.props.label).toBe('Close panel')
   await band.unmount()
 })
 

@@ -71,6 +71,8 @@ const busyAtom = atom({ plugin: 'presence', key: 'isBusy' } as const, false)
 const terminalAtom = atom({ plugin: 'presence', key: 'isTerminal' } as const, false)
 /** When the person closed the panel by hand (0: not since it was last opened on their ask). */
 const closedAtom = atom({ plugin: 'presence', key: 'closedAt' } as const, 0)
+/** Whether the side panel is open and placed, as this plugin last opened or saw it closed. */
+const panelOpenAtom = atom({ plugin: 'presence', key: 'isPanelOpen' } as const, false)
 const engineMode = { plugin: 'engine', key: 'mode' } as const
 
 // This load's own working values: a reload starts them over, and `register`
@@ -577,6 +579,24 @@ const responsesTab = async ($: Dollar, e: ResolveInput<'Pane'>) => {
   )
 }
 
+/**
+ * The label's panel button: closes a panel that is open and on screen, the
+ * person's own close (it stays closed in this chat until they open it again);
+ * otherwise opens it, or brings it to the front.
+ */
+const togglePanel = async ($: Dollar): Promise<void> => {
+  const pane = (await $.ui.panes()).find(one => one.id === PANE)
+  if (pane?.isPlaced === true && pane.isShown) {
+    const now = Date.now()
+    await update($, closedAtom, () => now)
+    await update($, panelOpenAtom, () => false)
+    await $.ui.close({ id: PANE })
+
+    return
+  }
+  await openPane($, 'command')
+}
+
 /** Opens the side panel on its Away responses tab: the settings and their descriptions. */
 const openSettings = async ($: Dollar): Promise<void> => {
   await update($, paneTabAtom, () => 'responses')
@@ -621,6 +641,7 @@ const openPane = async ($: Dollar, how: 'auto' | 'answer' | 'command'): Promise<
         : { id: PANE, title: TITLE, placement: 'widget' },
     )
     lastOpen = opened.isPlaced ? `placed (${how})` : `waiting (${how}): ${opened.reason}`
+    await update($, panelOpenAtom, () => opened.isPlaced)
   } catch (error) {
     lastOpen = `refused (${how}): ${error instanceof Error ? error.message : String(error)}`
   }
@@ -1212,6 +1233,9 @@ export const register: Register = on => {
       const now = Date.now()
       await update($, closedAtom, () => now)
     }
+    if (e.id === PANE) {
+      await update($, panelOpenAtom, () => false)
+    }
 
     return next(e)
   }).catch(($, e, next) => next(e))
@@ -1237,6 +1261,7 @@ export const register: Register = on => {
     const profiles = await read($, profilesAtom)
     const response = responseFor(profiles, await read($, chatProfileAtom), await read($, chatResponseAtom))
     const open = await read($, bandOpenAtom)
+    const isPanelOpen = await read($, panelOpenAtom)
     const isNarrow = e.props.bodyColumns < NARROW_COLUMNS
     const isAway = p.status === 'away'
     const minutesLeft = p.until === null ? undefined : Math.max(0, Math.ceil((p.until - now) / MINUTE))
@@ -1307,7 +1332,11 @@ export const register: Register = on => {
           {!isAway && held.length > 0 && !isBusy && (
             <Button key="band-continue" variant="primary" label="Continue" onPress={() => resumeIfIdle($)} />
           )}
-          <Button key="band-panel" label={isNarrow ? 'Panel' : 'Open panel'} onPress={() => openPane($, 'command')} />
+          <Button
+            key="band-panel"
+            label={isPanelOpen ? (isNarrow ? 'Close' : 'Close panel') : isNarrow ? 'Panel' : 'Open panel'}
+            onPress={() => togglePanel($)}
+          />
         </Box>
       </Box>
     )
