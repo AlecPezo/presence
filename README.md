@@ -4,7 +4,7 @@ Tell Claude whether you're at your device. While you're away, anything that need
 
 ## Using it
 
-- **Desktop app, phone and VS Code:** one Presence row above the message box shows your status, the countdown and anything held. Click it for the dropdown: step away for 15 min, 30 min, 1 hr, 2 hr or No timer; **+15 min**; **I'm back**; **Continue**. Where an app doesn't draw that row, a side panel opens instead, and `/presence open` shows the side panel any time. `/presence debug` reports what's drawn where.
+- **Desktop app, phone and VS Code:** one row above the message box holds two titles: **Presence** (your status, the countdown and anything held) and **Away response** (what Claude does while you're away). Click a title and its options open on the line beneath it; only one is open at a time. Presence offers 15 min, 30 min, 1 hr, 2 hr or No timer, **+15 min**, **I'm back** and **Continue**; Away response offers the profiles and **Edit responses…**. Where an app doesn't draw that row, a side panel opens instead, and `/presence open` shows the side panel any time. `/presence debug` reports what's drawn where.
 - **Terminal:** no row or panel. Use `/away 30m` (or `1h`, `1h30m`, or nothing for no timer), `/back`, `/presence` for a picker, and `/presence status`. While you're away, the line under the prompt says so.
 - **Your phone:** open a chat through Remote Control in the Claude app and the same row is there. `/back`, `/away 20m` and `/presence` (a picker) work from the phone too. Remote Control has to be on for the chat: Settings → Code → Connect new sessions to Remote Control, or the chat's own Remote Control switch.
 
@@ -19,12 +19,12 @@ Tell Claude whether you're at your device. While you're away, anything that need
 
 ## Away responses
 
-What Claude does while you're away is up to you. Next to the Presence tab, **Away response** opens a dropdown:
+What Claude does while you're away is up to you. Pick a profile for the current chat from **Away response** in the row above the message box. The full settings, with descriptions, are in the Presence side panel's **Away responses** tab (**Edit responses…** in the row, or `/presence settings`):
 
 - **Default** applies to every chat unless you choose otherwise. Edit its text to change the default everywhere.
 - **Profiles** (Default, Pause, Plan only, Push on, and any you add) are shared by all chats. Pick one for the current chat only.
 - **This chat only:** type a response that applies to this chat alone, over any profile. Clear it to go back.
-- Add a profile by typing `Name: what Claude should do` in the edit field.
+- Add or replace a profile by typing `Name: what Claude should do` in the profile field. Each non-Default profile has a Delete button.
 
 From the terminal or a phone: `/presence response` shows it; `/presence response use Pause`, `/presence response chat <text>`, `/presence response clear`, `/presence response edit <profile>: <text>`, `/presence response delete <profile>`.
 

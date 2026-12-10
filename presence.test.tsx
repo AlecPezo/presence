@@ -386,15 +386,66 @@ test('away responses: Default by default, a profile per chat, and a chat-only re
   expect(board).toContain('Default')
 })
 
-test('the label offers the away responses dropdown', async ($, on) => {
-  engine(on)
+test('the label opens one section at a time: presence or away response', async ($, on) => {
+  const { world } = engine(on)
   await start($)
+  for (const surface of ['desktop', 'mobile', 'vscode'] as const) {
+    const band = await $.ui.mount({ ...BAND, surface })
+    expect(await band.find({ key: 'band-away-30' })).toBeUndefined()
+    expect(await band.find({ key: 'band-profile-Pause' })).toBeUndefined()
+
+    await band.press({ key: 'band-header' })
+    expect(await band.find({ key: 'band-away-30' })).toBeDefined()
+    expect(await band.find({ key: 'band-profile-Pause' })).toBeUndefined()
+
+    await band.press({ key: 'band-responses' })
+    expect(await band.find({ key: 'band-away-30' })).toBeUndefined()
+    expect(await band.find({ key: 'band-profile-Pause' })).toBeDefined()
+    // The descriptions live in the side panel now, not the label.
+    expect(await band.find({ type: 'Text', text: /Keep going with everything/ })).toBeUndefined()
+
+    await band.press({ key: 'band-responses' })
+    expect(await band.find({ key: 'band-profile-Pause' })).toBeUndefined()
+    await band.unmount()
+  }
+
   const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
   await band.press({ key: 'band-responses' })
-  expect(await band.find({ type: 'Text', text: /"Default":/ })).toBeDefined()
   await band.press({ key: 'band-profile-Plan only' })
-  expect(await band.find({ type: 'Text', text: /"Plan only":/ })).toBeDefined()
-  await band.input({ key: 'band-chat-response', text: 'Write docs only.' })
-  expect(await band.find({ type: 'Text', text: /"This chat": Write docs only\./ })).toBeDefined()
+  expect((await band.find({ key: 'band-responses' }))).toBeDefined()
+  expect(await band.find({ type: 'Text', text: /^Plan only$/ })).toBeDefined()
+  world.opened.length = 0
+  await band.press({ key: 'band-settings' })
+  expect(world.opened).toContain('presence')
   await band.unmount()
+})
+
+test('the side panel has an Away responses tab with the settings and descriptions', async ($, on) => {
+  const { world } = engine(on)
+  await start($)
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await pane.find({ key: 'tab-status' })).toBeDefined()
+  await pane.press({ key: 'tab-responses' })
+  expect(await pane.find({ type: 'Text', text: /How Claude acts while you're away/ })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /Keep going with everything/ })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /In use in this chat: Default/ })).toBeDefined()
+
+  await pane.press({ key: 'profile-use-Pause' })
+  expect(await pane.find({ type: 'Text', text: /In use in this chat: Pause/ })).toBeDefined()
+
+  await pane.input({ key: 'chat-response', text: 'Write docs only.' })
+  expect(await pane.find({ type: 'Text', text: /In use in this chat: This chat/ })).toBeDefined()
+
+  await pane.input({ key: 'edit-profile', text: 'Night: Run the long test suite.' })
+  expect(world.files.get(BOARD)?.text ?? '').toContain('Run the long test suite.')
+  expect(await pane.find({ key: 'profile-delete-Night' })).toBeDefined()
+  await pane.press({ key: 'profile-delete-Night' })
+  expect(await pane.find({ key: 'profile-delete-Night' })).toBeUndefined()
+
+  await pane.press({ key: 'tab-status' })
+  expect(await pane.find({ type: 'Text', text: /At this device/ })).toBeDefined()
+  await pane.unmount()
+
+  const opened = await $.command.run({ command: 'presence', args: 'settings' })
+  expect(opened.text).toContain('Away responses tab')
 })

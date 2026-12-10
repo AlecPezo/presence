@@ -73,8 +73,10 @@ declare module 'claude-code' {
       chatProfile: string
       /** A response for this chat alone, over any profile; empty for none. */
       chatResponse: string
-      /** Whether the responses dropdown is open. */
-      isResponsesOpen: boolean
+      /** Which section of the label is open: 'presence', 'responses', or '' for neither. */
+      bandOpen: string
+      /** The side pane's open tab: 'status' or 'responses'. */
+      paneTab: string
     }
   }
 }

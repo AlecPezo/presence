@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, ResolveInput } from 'claude-code'
 
 import type { Elsewhere, HeldRecord, HeldRequest, Presence } from '../types'
 import {
@@ -61,7 +61,8 @@ const profilesAtom = atom({ plugin: 'presence', key: 'profiles' } as const, { ..
 // This chat's own choice, kept with the conversation so a resume brings it back.
 const chatProfileAtom = atom({ plugin: 'presence', key: 'chatProfile' } as const, '')
 const chatResponseAtom = atom({ plugin: 'presence', key: 'chatResponse' } as const, '')
-const responsesOpenAtom = atom({ plugin: 'presence', key: 'isResponsesOpen' } as const, false)
+const bandOpenAtom = atom({ plugin: 'presence', key: 'bandOpen' } as const, '')
+const paneTabAtom = atom({ plugin: 'presence', key: 'paneTab' } as const, 'status')
 const expandedAtom = atom({ plugin: 'presence', key: 'isExpanded' } as const, false)
 const busyAtom = atom({ plugin: 'presence', key: 'isBusy' } as const, false)
 const terminalAtom = atom({ plugin: 'presence', key: 'isTerminal' } as const, false)
@@ -285,6 +286,7 @@ const adopt = async ($: Dollar, p: Presence, at?: number): Promise<void> => {
     const held = await read($, heldAtom)
     if (held.length > 0) {
       await update($, expandedAtom, () => true)
+      await update($, bandOpenAtom, () => 'presence')
       if (p.by === 'timer') {
         // Presumed back, not seen: say what waits, and let the person start it.
         await notify(
@@ -494,6 +496,94 @@ const refreshStatusLine = async ($: Dollar): Promise<void> => {
     $.ui.status(text)
   }
 }
+
+/**
+ * The side panel's Away responses tab: what being away means to Claude, every
+ * profile with its full text, and the places to change them.
+ */
+const responsesTab = async ($: Dollar, e: ResolveInput<'Pane'>) => {
+  const { Box, Button, Input, Text } = $.ui.resolve(e)
+  const profiles = await read($, profilesAtom)
+  const chatProfile = await read($, chatProfileAtom)
+  const chatResponse = await read($, chatResponseAtom)
+  const response = responseFor(profiles, chatProfile, chatResponse)
+  const followed = chatProfile !== '' && profiles[chatProfile] !== undefined ? chatProfile : DEFAULT_PROFILE
+  const names = [DEFAULT_PROFILE, ...Object.keys(profiles).filter(name => name !== DEFAULT_PROFILE)]
+
+  return (
+    <Box flexDirection="column" gap={1}>
+      <Box flexDirection="column">
+        <Text weight="semibold">How Claude acts while you're away</Text>
+        <Text dimColor>
+          When you mark yourself away, every running chat is told you're away and when you expect to be back.
+          Anything that needs you (a permission prompt, a question, a plan to approve) is held instead of
+          shown, and Claude follows the away response below. What it can't settle alone it queues for you;
+          when you're back, each chat lists what's waiting so you can answer it at once.
+        </Text>
+      </Box>
+      <Box flexDirection="column">
+        <Text weight="semibold">{`In use in this chat: ${response.name}`}</Text>
+        <Text dimColor>
+          This chat's own response comes first, then the profile this chat uses, then Default. Profiles are
+          shared by every chat on this machine.
+        </Text>
+      </Box>
+      {names.map(name => (
+        <Box flexDirection="column">
+          <Box flexDirection="row" flexWrap="wrap" gap={1}>
+            <Text weight="semibold">{name}</Text>
+            {name === followed ? (
+              <Text color="success">{response.name === 'This chat' ? '(chosen, under this chat’s own text)' : '✓ in use'}</Text>
+            ) : (
+              <Button key={`profile-use-${name}`} label="Use in this chat" onPress={() => chooseProfile($, name)} />
+            )}
+            {name !== DEFAULT_PROFILE && (
+              <Button key={`profile-delete-${name}`} plain dimColor label="Delete" onPress={() => deleteProfile($, name)} />
+            )}
+          </Box>
+          <Text dimColor>{profiles[name] ?? ''}</Text>
+        </Box>
+      ))}
+      <Box flexDirection="column">
+        <Text weight="semibold">This chat only</Text>
+        <Text dimColor>Overrides every profile, in this chat alone. Leave it empty to follow the profile.</Text>
+        <Input
+          key="chat-response"
+          label="This chat: "
+          placeholder="What Claude should do in this chat while you're away"
+          value={chatResponse}
+          submitLabel="save"
+          onSubmit={value => setChatResponse($, value)}
+        />
+      </Box>
+      <Box flexDirection="column">
+        <Text weight="semibold">Edit or add a profile</Text>
+        <Text dimColor>Type Name: what Claude should do. An existing name is replaced (Default included); a new one is added.</Text>
+        <Input
+          key="edit-profile"
+          label="Profile: "
+          placeholder="Night: Run the long test suite and summarize the failures."
+          submitLabel="save"
+          onSubmit={value => {
+            const typed = parseProfile(value)
+
+            return typed === undefined ? undefined : saveProfile($, typed.name, typed.text)
+          }}
+        />
+      </Box>
+    </Box>
+  )
+}
+
+/** Opens the side panel on its Away responses tab: the settings and their descriptions. */
+const openSettings = async ($: Dollar): Promise<void> => {
+  await update($, paneTabAtom, () => 'responses')
+  await openPane($, 'command')
+}
+
+/** Opens one section of the label and closes the other; the open one closes. */
+const toggleBand = ($: Dollar, section: 'presence' | 'responses'): Promise<unknown> =>
+  update($, bandOpenAtom, value => (value === section ? '' : section))
 
 /**
  * Opens the panel as a widget, which the person can keep in the column beside
@@ -1075,11 +1165,17 @@ export const register: Register = on => {
     if (word === 'debug') {
       return { text: await debugReport($, p, now) }
     }
+    if ((word === 'settings' || word === 'responses-tab') && !isTerminalSession) {
+      await openSettings($)
+
+      return answer(`Presence settings opened in the side panel (Away responses tab). ${lastOpen}.`)
+    }
     if (word !== '' && word !== 'open') {
       return goAwayCommand($, e.args)
     }
     if (!isTerminalSession) {
       await update($, expandedAtom, () => true)
+      await update($, bandOpenAtom, () => 'presence')
       if (word === 'open' || !hasBandRendered) {
         await openPane($, 'command')
 
@@ -1118,135 +1214,106 @@ export const register: Register = on => {
       hasBandRendered = true
       trace(`label drawn on ${e.surface}`)
     }
-    const { Box, Button, Input, Text } = $.ui.resolve(e)
+    const { Box, Button, Text } = $.ui.resolve(e)
     const p = await read($, presenceAtom)
     const now = Math.max(await read($, nowAtom), p.since)
     const held = await read($, heldAtom)
-    const isExpanded = await read($, expandedAtom)
     const isBusy = await read($, busyAtom)
     const profiles = await read($, profilesAtom)
-    const chatResponse = await read($, chatResponseAtom)
-    const response = responseFor(profiles, await read($, chatProfileAtom), chatResponse)
-    const isResponsesOpen = await read($, responsesOpenAtom)
+    const response = responseFor(profiles, await read($, chatProfileAtom), await read($, chatResponseAtom))
+    const open = await read($, bandOpenAtom)
     const profileNames = [DEFAULT_PROFILE, ...Object.keys(profiles).filter(name => name !== DEFAULT_PROFILE)]
     const isAway = p.status === 'away'
     const minutesLeft = p.until === null ? undefined : Math.max(0, Math.ceil((p.until - now) / MINUTE))
     const label = isAway
-      ? `Away${minutesLeft === undefined ? ', no timer' : ` · ${minutesLeft} min left · back ~${formatClock(p.until ?? now)}`}`
+      ? `Away${minutesLeft === undefined ? ', no timer' : ` · ${minutesLeft} min left`}`
       : held.length > 0
         ? 'Back'
         : 'At this device'
 
-    return (
-      <Box flexDirection="column">
-        <Box flexDirection="row" flexWrap="wrap" gap={1}>
-          <Button key="band-header" plain onPress={() => update($, expandedAtom, value => !value)}>
-            <Text color={isAway ? 'warning' : 'success'}>{isAway ? '◐' : '●'}</Text>
-            <Text weight="semibold">{` Presence: ${label}`}</Text>
-            {held.length > 0 && <Text color="warning">{` · ${held.length} held`}</Text>}
-            <Text dimColor>{isExpanded ? ' ▾' : ' ▸'}</Text>
-          </Button>
-          {isAway && (
-            <Button
-              key="band-back"
-              variant="primary"
-              label="I'm back"
-              onPress={async () => {
-                await setHere($, 'panel')
-                await resumeIfIdle($)
-              }}
-            />
-          )}
-          {!isAway && held.length > 0 && !isBusy && (
-            <Button key="band-continue" variant="primary" label="Continue" onPress={() => resumeIfIdle($)} />
-          )}
+    // Two titles on one line; the open one's options sit on the lines beneath.
+    const titles = (
+      <Box flexDirection="row" flexWrap="wrap" gap={2}>
+        <Button key="band-header" plain onPress={() => toggleBand($, 'presence')}>
+          <Text color={isAway ? 'warning' : 'success'}>{isAway ? '◐' : '●'}</Text>
+          <Text weight="semibold">{` Presence: ${label}`}</Text>
+          {held.length > 0 && <Text color="warning">{` · ${held.length} held`}</Text>}
+          <Text dimColor>{open === 'presence' ? ' ▾' : ' ▸'}</Text>
+        </Button>
+        <Button key="band-responses" plain onPress={() => toggleBand($, 'responses')}>
+          <Text dimColor>Away response: </Text>
+          <Text weight="semibold">{response.name}</Text>
+          <Text dimColor>{open === 'responses' ? ' ▾' : ' ▸'}</Text>
+        </Button>
+        {isAway && (
           <Button
-            key="band-responses"
-            plain
+            key="band-back"
+            variant="primary"
+            label="I'm back"
             onPress={async () => {
-              await update($, responsesOpenAtom, value => !value)
+              await setHere($, 'panel')
+              await resumeIfIdle($)
             }}
-          >
-            <Text dimColor>Away response: </Text>
-            <Text weight="semibold">{response.name}</Text>
-            <Text dimColor>{isResponsesOpen ? ' ▾' : ' ▸'}</Text>
-          </Button>
-        </Box>
-        {isResponsesOpen && (
-          <Box flexDirection="column">
-            <Box flexDirection="row" flexWrap="wrap" gap={1}>
-              {profileNames.map(name => (
-                <Button
-                  key={`band-profile-${name}`}
-                  label={name === response.name ? `✓ ${name}` : name}
-                  variant={name === response.name ? 'primary' : 'secondary'}
-                  onPress={() => chooseProfile($, name)}
-                />
-              ))}
-            </Box>
-            <Text dimColor>{`"${response.name}": ${response.text}`}</Text>
-            <Input
-              key="band-chat-response"
-              label="This chat only: "
-              placeholder="What Claude should do in this chat while you're away (Enter to save, empty to clear)"
-              value={chatResponse}
-              submitLabel="save"
-              onSubmit={value => setChatResponse($, value)}
-            />
-            <Input
-              key="band-edit-profile"
-              label="Edit for every chat: "
-              placeholder={`${response.name === 'This chat' ? DEFAULT_PROFILE : response.name}: new text (or New name: text to add a profile)`}
-              submitLabel="save"
-              onSubmit={value => {
-                const typed = parseProfile(value)
-                if (typed !== undefined) {
-                  return saveProfile($, typed.name, typed.text)
-                }
-                const name = response.name === 'This chat' ? DEFAULT_PROFILE : response.name
+          />
+        )}
+        {!isAway && held.length > 0 && !isBusy && (
+          <Button key="band-continue" variant="primary" label="Continue" onPress={() => resumeIfIdle($)} />
+        )}
+      </Box>
+    )
 
-                return value.trim() === '' ? undefined : saveProfile($, name, value)
-              }}
-            />
-            {response.name !== DEFAULT_PROFILE && response.name !== 'This chat' && (
-              <Button
-                key="band-delete-profile"
-                plain
-                dimColor
-                label={`Delete "${response.name}" profile`}
-                onPress={() => deleteProfile($, response.name)}
-              />
+    const presenceOptions = (
+      <Box flexDirection="column">
+        {isAway ? (
+          <Box flexDirection="row" flexWrap="wrap" gap={1}>
+            <Text dimColor>
+              {p.until === null ? `Away since ${formatClock(p.since)}` : `Back around ${formatClock(p.until)}`}
+            </Text>
+            {p.until !== null && (
+              <Button key="band-extend" label={`+${EXTEND_MINUTES} min`} onPress={() => extendAway($, EXTEND_MINUTES)} />
             )}
           </Box>
-        )}
-        {isExpanded && !isAway && (
+        ) : (
           <Box flexDirection="row" flexWrap="wrap" gap={1}>
             <Text dimColor>Step away for</Text>
             {PRESETS.map(minutes => (
-              <Button
-                key={`band-away-${minutes}`}
-                label={formatSpan(minutes)}
-                onPress={() => setAway($, minutes, 'panel')}
-              />
+              <Button key={`band-away-${minutes}`} label={formatSpan(minutes)} onPress={() => setAway($, minutes, 'panel')} />
             ))}
             <Button key="band-away-open" label="No timer" onPress={() => setAway($, null, 'panel')} />
           </Box>
         )}
-        {isExpanded && isAway && (
-          <Box flexDirection="row" flexWrap="wrap" gap={1}>
-            {p.until !== null && (
-              <Button key="band-extend" label={`+${EXTEND_MINUTES} min`} onPress={() => extendAway($, EXTEND_MINUTES)} />
-            )}
-            <Text dimColor>Requests that need you are held; Claude keeps working on the rest.</Text>
-          </Box>
-        )}
-        {isExpanded &&
-          held.slice(-3).map(item => (
-            <Text dimColor>{`• ${kindLabel(item.kind)}: ${item.summary} (${formatClock(item.at)})`}</Text>
-          ))}
-        {isExpanded && !isAway && held.length > 0 && (
+        {held.slice(-3).map(item => (
+          <Text dimColor>{`• ${kindLabel(item.kind)}: ${item.summary} (${formatClock(item.at)})`}</Text>
+        ))}
+        {!isAway && held.length > 0 && (
           <Button key="band-clear" plain dimColor label="Clear held list" onPress={() => clearHeld($)} />
         )}
+      </Box>
+    )
+
+    const responseOptions = (
+      <Box flexDirection="row" flexWrap="wrap" gap={1}>
+        <Text dimColor>Use</Text>
+        {response.name === 'This chat' && (
+          <Button key="band-profile-This chat" variant="primary" label="✓ This chat" onPress={() => openSettings($)} />
+        )}
+        {profileNames.map(name => (
+          <Button
+            key={`band-profile-${name}`}
+            label={name === response.name ? `✓ ${name}` : name}
+            variant={name === response.name ? 'primary' : 'secondary'}
+            onPress={() => chooseProfile($, name)}
+          />
+        ))}
+        <Button key="band-settings" plain dimColor label="Edit responses…" onPress={() => openSettings($)} />
+      </Box>
+    )
+
+    return (
+      <Box flexDirection="column">
+        {titles}
+        {open === 'presence' && presenceOptions}
+        {open === 'responses' && responseOptions}
       </Box>
     )
   }).catch(($, e, next) => next(e))
@@ -1300,6 +1367,33 @@ export const register: Register = on => {
       )
     }
 
+    const tab = await read($, paneTabAtom)
+    const tabs = (
+      <Box flexDirection="row" gap={1}>
+        {(
+          [
+            ['status', 'Status'],
+            ['responses', 'Away responses'],
+          ] as const
+        ).map(([id, name]) => (
+          <Button
+            key={`tab-${id}`}
+            label={name}
+            variant={tab === id ? 'primary' : 'secondary'}
+            onPress={() => update($, paneTabAtom, () => id)}
+          />
+        ))}
+      </Box>
+    )
+    if (tab === 'responses') {
+      return (
+        <Box flexDirection="column" gap={1}>
+          {tabs}
+          {await responsesTab($, e)}
+        </Box>
+      )
+    }
+
     const header = (
       <Button key="header" plain onPress={() => update($, expandedAtom, value => !value)}>
         {dot}
@@ -1309,7 +1403,12 @@ export const register: Register = on => {
       </Button>
     )
     if (!isExpanded) {
-      return <Box flexDirection="column">{header}</Box>
+      return (
+        <Box flexDirection="column" gap={1}>
+          {tabs}
+          {header}
+        </Box>
+      )
     }
 
     const awayBody = (
@@ -1381,6 +1480,7 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="column" gap={1}>
+        {tabs}
         {header}
         {isAway ? awayBody : hereBody}
         {heldBody}

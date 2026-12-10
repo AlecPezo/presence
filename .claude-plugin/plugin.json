@@ -1,6 +1,6 @@
 {
   "name": "presence",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Tell Claude whether you're at your device. While you're away, permission prompts and questions are held instead of left waiting, and every running chat on this machine follows the same status.",
   "license": "LicenseRef-Proprietary",
   "types": "./types/index.d.ts"
