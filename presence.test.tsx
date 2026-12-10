@@ -26,14 +26,17 @@ type World = {
   contexts: string[][]
   statuses: (string | undefined)[]
   opened: string[]
+  isOpen: boolean
   files: Map<string, { text: string; version: number }>
 }
 
 const BOARD = 'C:\\Users\\tester\\.claude\\presence\\shared.json'
 
 /** Nothing sits beneath the plugin in a test: these hooks stand for the engine. */
-const engine = (on: On, surface: 'desktop' | 'terminal' = 'desktop') => {
-  const world: World = { submitted: [], contexts: [], statuses: [], opened: [], files: new Map() }
+type Surface = (typeof SURFACES)[number]
+
+const engine = (on: On, surface: Surface = 'desktop') => {
+  const world: World = { submitted: [], contexts: [], statuses: [], opened: [], isOpen: false, files: new Map() }
   const clock = mock.clock(on, { now: T0 })
   mock.env(on, { USERPROFILE: 'C:/Users/tester' })
   let versions = 0
@@ -68,15 +71,19 @@ const engine = (on: On, surface: 'desktop' | 'terminal' = 'desktop') => {
   on('session.cwd', () => ({ value: 'C:\\work\\demo' }))
   on('session.id', () => ({ value: 'session-1' }))
   on('session.surfaces', () => ({ value: [surface] }))
+  on('session.attach', (_, e) => ({ clientId: e.clientId }))
   on('session.info', () => ({ value: { transcriptPath: '' } }))
   on('command.register', (_, e) => ({ value: { command: e.name } as never }))
   on('tool.register', (_, e) => ({ value: { tool: `mcp__presence__${e.name}` } as never }))
   on('ui.open', (_, e) => {
     world.opened.push(e.id)
+    world.isOpen = true
 
     return { value: { isPlaced: true } }
   })
-  on('ui.panes', () => ({ value: [] }))
+  on('ui.panes', () => ({
+    value: world.isOpen ? [{ id: 'presence', title: 'Presence', isShown: true, isFocused: false, isPlaced: true }] : [],
+  }))
   on('ui.status', (_, e) => {
     world.statuses.push(e.text)
 
@@ -97,7 +104,7 @@ const engine = (on: On, surface: 'desktop' | 'terminal' = 'desktop') => {
   return { clock, session, world }
 }
 
-const start = ($: Parameters<Parameters<typeof test>[1]>[0], surface: 'desktop' | 'terminal' = 'desktop') =>
+const start = ($: Parameters<Parameters<typeof test>[1]>[0], surface: Surface = 'desktop') =>
   $.session.start({ cwd: 'C:\\work\\demo', surface, isInteractive: true })
 
 test('durations read as minutes, or no timer', () => {
@@ -130,7 +137,6 @@ test('away holds a permission prompt; /back hands it back to Claude', async ($, 
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect((await ui.find({ type: 'Text', text: /held/ }))?.text).toContain('1 held')
-  await ui.press({ key: 'header' })
   expect((await ui.find({ type: 'Text', text: /^Held for you/ }))?.text).toBe('Held for you (1)')
   expect(await ui.find({ type: 'Text', text: /npm install -g typescript/ })).toBeDefined()
   await ui.unmount()
@@ -180,7 +186,7 @@ test('the panel steps away from its own buttons', async ($, on) => {
   await start($)
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  await ui.press({ key: 'header' })
+  expect(await ui.find({ type: 'Text', text: /Step away for/ })).toBeDefined()
   await ui.press({ key: 'away-15' })
   expect((await ui.find({ type: 'Text', text: /left/ }))?.text).toContain('15:00 left')
   await ui.press({ key: 'extend' })
@@ -202,9 +208,7 @@ test('the panel draws on every surface, here and away, docked and as a widget', 
     for (const surface of SURFACES) {
       const ui = await $.ui.mount({ ...PANE, surface })
       expect(await ui.drawn()).toBeDefined()
-      await ui.press({ key: 'header' })
-      expect(await ui.drawn()).toBeDefined()
-      await ui.press({ key: 'header' })
+      expect(await ui.find({ key: status === 'here' ? 'away-30' : 'back' })).toBeDefined()
       await ui.unmount()
     }
     const widget = await $.ui.mount({
@@ -282,32 +286,75 @@ test('/presence debug says where the interface stands', async ($, on) => {
   expect(after.text).toContain('label above the message box: drawn')
 })
 
+/** What the label's Presence title says, as every app reads it. */
+const titleOf = async (band: { find: (query: { key: string }) => Promise<{ props: Record<string, unknown> } | undefined> }) =>
+  String((await band.find({ key: 'band-header' }))?.props.label ?? '')
+
 test('the label shows on desktop, a phone and VS Code, and not in the terminal', async ($, on) => {
   engine(on)
   await start($)
   for (const surface of ['desktop', 'mobile', 'vscode'] as const) {
     const band = await $.ui.mount({ ...BAND, surface })
-    expect((await band.find({ type: 'Text', text: /Presence:/ }))?.text).toContain('At this device')
+    expect(await titleOf(band)).toContain('Presence: At this device')
+    expect(await band.find({ key: 'band-responses' })).toBeDefined()
+    expect(await band.find({ key: 'band-panel' })).toBeDefined()
     await band.unmount()
   }
   const terminal = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect(await terminal.find({ type: 'Text', text: /Presence:/ })).toBeUndefined()
+  expect(await terminal.find({ key: 'band-header' })).toBeUndefined()
   await terminal.unmount()
 
-  // From a phone: open the dropdown, step away, come back.
+  // From a phone: open the Presence section, step away, come back.
   const phone = await $.ui.mount({ ...BAND, surface: 'mobile' })
   await phone.press({ key: 'band-header' })
   await phone.press({ key: 'band-away-30' })
-  expect((await phone.find({ type: 'Text', text: /Presence:/ }))?.text).toContain('Away')
-  expect((await phone.find({ type: 'Text', text: /Presence:/ }))?.text).toContain('30 min left')
+  expect(await titleOf(phone)).toContain('Away · 30 min left')
+  expect(await phone.find({ key: 'band-back' })).toBeDefined()
   await phone.press({ key: 'band-back' })
-  expect((await phone.find({ type: 'Text', text: /Presence:/ }))?.text).toContain('At this device')
+  expect(await titleOf(phone)).toContain('At this device')
   await phone.unmount()
 })
 
-test('the side panel stands in only where no app draws the label', async ($, on) => {
-  const { clock, world } = engine(on)
+test('on a narrow screen the label shortens its titles', async ($, on) => {
+  engine(on)
   await start($)
+  const phone = await $.ui.mount({ ...BAND, surface: 'mobile', props: { ...BAND.props, bodyColumns: 40 } })
+  expect(await titleOf(phone)).toContain('Presence: Here')
+  expect(String((await phone.find({ key: 'band-responses' }))?.props.label)).toContain('Response: Default')
+  expect((await phone.find({ key: 'band-panel' }))?.props.label).toBe('Panel')
+  await phone.unmount()
+})
+
+test('the desktop app opens the panel by itself, and the label opens it in one click', async ($, on) => {
+  const { world } = engine(on)
+  await start($)
+  expect(world.opened).toEqual(['presence'])
+
+  // Already open: a prompt or the app attaching again leaves it be.
+  await $.prompt.submit({ text: 'Carry on.', origin: { kind: 'composer' } } as never)
+  await $.session.attach({ surface: 'desktop', clientId: 'app-2' } as never)
+  expect(world.opened).toEqual(['presence'])
+
+  // The label's Open panel button is the person's own ask: it always opens (and raises) it.
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await band.press({ key: 'band-panel' })
+  expect(world.opened).toEqual(['presence', 'presence'])
+  await band.unmount()
+})
+
+test('a typed prompt places a panel the app held back for want of width', async ($, on) => {
+  const { world } = engine(on)
+  await start($)
+  world.isOpen = false
+  world.opened.length = 0
+  await $.prompt.submit({ text: 'Go on.', origin: { kind: 'composer' } } as never)
+  expect(world.opened).toEqual(['presence'])
+})
+
+test('the side panel stands in where an app draws no label', async ($, on) => {
+  const { clock, world } = engine(on, 'vscode')
+  await start($, 'vscode')
+  expect(world.opened).toEqual([])
   await clock.advance(9_000)
   expect(world.opened).toEqual(['presence'])
 })
@@ -339,10 +386,10 @@ test('a half-written shared file does not reset the status', async ($, on) => {
   expect(status.text).toContain('marked away')
 })
 
-test('no side panel where the label is drawn', async ($, on) => {
-  const { clock, world } = engine(on)
-  await start($)
-  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+test('away from the desktop app, no side panel where the label is drawn', async ($, on) => {
+  const { clock, world } = engine(on, 'vscode')
+  await start($, 'vscode')
+  const band = await $.ui.mount({ ...BAND, surface: 'vscode' })
   await clock.advance(9_000)
   expect(world.opened).toEqual([])
   await band.unmount()
@@ -424,7 +471,7 @@ test('the side panel has an Away responses tab with the settings and description
   const { world } = engine(on)
   await start($)
   const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect(await pane.find({ key: 'tab-status' })).toBeDefined()
+  expect(await pane.find({ key: 'tab-presence' })).toBeDefined()
   await pane.press({ key: 'tab-responses' })
   expect(await pane.find({ type: 'Text', text: /How Claude acts while you're away/ })).toBeDefined()
   expect(await pane.find({ type: 'Text', text: /Keep going with everything/ })).toBeDefined()
@@ -442,10 +489,42 @@ test('the side panel has an Away responses tab with the settings and description
   await pane.press({ key: 'profile-delete-Night' })
   expect(await pane.find({ key: 'profile-delete-Night' })).toBeUndefined()
 
-  await pane.press({ key: 'tab-status' })
+  await pane.press({ key: 'tab-presence' })
   expect(await pane.find({ type: 'Text', text: /At this device/ })).toBeDefined()
   await pane.unmount()
 
   const opened = await $.command.run({ command: 'presence', args: 'settings' })
   expect(opened.text).toContain('Away responses tab')
+})
+
+test('the label draws its fullest state on every app: away, a timer, several held', async ($, on) => {
+  engine(on)
+  await start($)
+  await $.command.run({ command: 'away', args: '45m' })
+  for (const command of ['npm install', 'git push', 'rm -rf build', 'docker compose up']) {
+    await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command } })
+  }
+  for (const surface of ['desktop', 'mobile', 'vscode'] as const) {
+    for (const bodyColumns of [100, 40]) {
+      const band = await $.ui.mount({ ...BAND, surface, props: { ...BAND.props, bodyColumns } })
+      expect(await titleOf(band)).toContain('4 held')
+      await band.press({ key: 'band-header' })
+      expect(await band.find({ key: 'band-extend' })).toBeDefined()
+      expect(await band.find({ key: 'band-back' })).toBeDefined()
+      expect(await band.find({ type: 'Text', text: /^Waiting \(4\)$/ })).toBeDefined()
+      expect(await band.find({ type: 'Text', text: /and 1 more in the panel/ })).toBeDefined()
+      await band.press({ key: 'band-responses' })
+      expect(await band.find({ key: 'band-extend' })).toBeUndefined()
+      expect(await band.find({ key: 'band-settings' })).toBeDefined()
+      await band.press({ key: 'band-responses' })
+      await band.unmount()
+    }
+  }
+
+  // Back with requests waiting: the Presence section opens by itself, I'm back goes.
+  await $.command.run({ command: 'back', args: '' })
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await band.find({ key: 'band-back' })).toBeUndefined()
+  expect(await band.find({ key: 'band-away-30' })).toBeDefined()
+  await band.unmount()
 })

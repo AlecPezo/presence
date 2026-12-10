@@ -4,14 +4,15 @@ Tell Claude whether you're at your device. While you're away, anything that need
 
 ## Using it
 
-- **Desktop app, phone and VS Code:** one row above the message box holds two titles: **Presence** (your status, the countdown and anything held) and **Away response** (what Claude does while you're away). Click a title and its options open on the line beneath it; only one is open at a time. Presence offers 15 min, 30 min, 1 hr, 2 hr or No timer, **+15 min**, **I'm back** and **Continue**; Away response offers the profiles and **Edit responses…**. Where an app doesn't draw that row, a side panel opens instead, and `/presence open` shows the side panel any time. `/presence debug` reports what's drawn where.
+- **Label above the message box** (desktop app, phone and VS Code): two titles, **Presence** (your status, the countdown and anything held) and **Away response** (what Claude does while you're away), with **I'm back** or **Continue** and **Open panel** at the right. Click a title and its options open in a box beneath it, one at a time: Presence has 15 min, 30 min, 1 hr, 2 hr or No timer (or, while you're away, your return time and **+15 min**) and what's waiting; Away response has the profiles and **Edit responses…**.
+- **Side panel:** a **Presence** tab with every control laid out, and an **Away responses** tab with the settings and what they mean. In the desktop app it opens by itself beside the chat: at the start of a chat when the window is wide enough, and otherwise when you send a message. Close it and it stays closed in that chat until you click **Open panel** in the label (or type `/presence`). Where an app doesn't draw the label, the panel opens instead. `/presence debug` reports what's drawn where.
 - **Terminal:** no row or panel. Use `/away 30m` (or `1h`, `1h30m`, or nothing for no timer), `/back`, `/presence` for a picker, and `/presence status`. While you're away, the line under the prompt says so.
 - **Your phone:** open a chat through Remote Control in the Claude app and the same row is there. `/back`, `/away 20m` and `/presence` (a picker) work from the phone too. Remote Control has to be on for the chat: Settings → Code → Connect new sessions to Remote Control, or the chat's own Remote Control switch.
 
 ## While you're away
 
 - A permission prompt or question is answered for you with a note: you're away, and when you're expected back. Claude keeps working on what doesn't need you and collects the rest. Nothing is ever approved for you.
-- Held requests show in the row's dropdown, and other chats' panels count them. You get one notification per chat.
+- Held requests show under the label's Presence title and in the panel, and other chats' panels count them. You get one notification per chat.
 - Claude can also queue items for you itself (a question, decision, approval or review) with its `queue_for_user` tool, instead of stopping to wait.
 - When you come back (**I'm back**, `/back`, or typing a prompt 3+ minutes after stepping away), every chat is told. Each idle chat with something waiting presents it at once as one short list you can answer; a running chat folds it into its work. If you just type a message, what's waiting rides along with it.
 - When the timer runs out you're presumed back, and chats with something waiting notify you.

@@ -37,6 +37,10 @@ const PANE = 'presence'
 const TITLE = 'Presence'
 const PRESETS = [15, 30, 60, 120] as const
 const EXTEND_MINUTES = 15
+/** Below this many columns (a phone) the label shortens its titles. */
+const NARROW_COLUMNS = 64
+/** The width of the captions that start the label's option rows, so the buttons line up. */
+const CAPTION_COLUMNS = 12
 /** A prompt typed at this device this long after going away means the person is back. */
 const AUTO_BACK_AFTER_MS = 3 * MINUTE
 const MAX_HELD = 30
@@ -62,8 +66,7 @@ const profilesAtom = atom({ plugin: 'presence', key: 'profiles' } as const, { ..
 const chatProfileAtom = atom({ plugin: 'presence', key: 'chatProfile' } as const, '')
 const chatResponseAtom = atom({ plugin: 'presence', key: 'chatResponse' } as const, '')
 const bandOpenAtom = atom({ plugin: 'presence', key: 'bandOpen' } as const, '')
-const paneTabAtom = atom({ plugin: 'presence', key: 'paneTab' } as const, 'status')
-const expandedAtom = atom({ plugin: 'presence', key: 'isExpanded' } as const, false)
+const paneTabAtom = atom({ plugin: 'presence', key: 'paneTab' } as const, 'presence')
 const busyAtom = atom({ plugin: 'presence', key: 'isBusy' } as const, false)
 const terminalAtom = atom({ plugin: 'presence', key: 'isTerminal' } as const, false)
 /** When the person closed the panel by hand (0: not since it was last opened on their ask). */
@@ -285,7 +288,6 @@ const adopt = async ($: Dollar, p: Presence, at?: number): Promise<void> => {
   if (before.status === 'away' && p.status === 'here') {
     const held = await read($, heldAtom)
     if (held.length > 0) {
-      await update($, expandedAtom, () => true)
       await update($, bandOpenAtom, () => 'presence')
       if (p.by === 'timer') {
         // Presumed back, not seen: say what waits, and let the person start it.
@@ -586,12 +588,13 @@ const toggleBand = ($: Dollar, section: 'presence' | 'responses'): Promise<unkno
   update($, bandOpenAtom, value => (value === section ? '' : section))
 
 /**
- * Opens the panel as a widget, which the person can keep in the column beside
- * the chat. The app holds back a pane a plugin opens by itself (`auto`: the
- * session's start, a surface attaching) on anything narrower than 144
- * columns; one opened in answer to the person (`answer`: a prompt they sent;
- * `command`: one they typed) is placed at any width. Only `command` reopens
- * a panel the person closed by hand.
+ * Opens the side panel. In the desktop app it opens by itself: at the chat's
+ * start and when the app attaches (`auto`), which the app places only on a
+ * window at least 144 columns wide (110 once the person has opened it), and
+ * again with each prompt they send there (`answer`), which it places at any
+ * width. `command` is their own ask (the label's Open panel button, a
+ * command): it raises the panel, and it is the only way back for a panel they
+ * closed by hand, which no automatic open touches in that chat.
  */
 const openPane = async ($: Dollar, how: 'auto' | 'answer' | 'command'): Promise<void> => {
   const closedAt = await read($, closedAtom)
@@ -836,7 +839,7 @@ const debugReport = async ($: Dollar, p: Presence, now: number): Promise<string>
     `  status: ${statusSentence(p, now)} (rev ${p.rev}, set by ${p.by})`,
     `  surfaces now: ${(await $.session.surfaces()).join(', ') || 'none'}; attached since load: ${attachedSurfaces.join(', ') || 'none'}`,
     `  terminal session: ${isTerminalSession ? 'yes' : 'no'}; permission mode: ${mode ?? 'unknown'}`,
-    `  panel: ${mine === undefined ? 'not open' : `open, ${mine.isPlaced ? 'placed' : 'waiting undrawn'}, ${mine.isShown ? 'shown' : 'not the shown pane'}`}; closed by hand: ${(await read($, closedAtom)) > 0 ? 'yes (/presence reopens it)' : 'no'}`,
+    `  panel: ${mine === undefined ? 'not open' : `open, ${mine.isPlaced ? 'placed' : 'waiting undrawn'}, ${mine.isShown ? 'shown' : 'not the shown pane'}`}; closed by hand: ${(await read($, closedAtom)) > 0 ? 'yes (Open panel in the label, or /presence, reopens it)' : 'no'}`,
     `  label above the message box: ${hasBandRendered ? 'drawn' : 'not drawn by any app yet'}; side panel last open: ${lastOpen}`,
     `  held here: ${held.length}; Claude last told: ${(await read($, toldAtom)).status}; busy: ${(await read($, busyAtom)) ? 'yes' : 'no'}`,
     `  plugin: ${$.plugin.name} at ${$.plugin.root}`,
@@ -941,9 +944,14 @@ export const register: Register = on => {
     await refreshStatusLine($)
     startTicking($)
     if (!isTerminalSession) {
-      // The label above the message box is the interface; the side panel stands in
-      // only where no app draws it within a few seconds.
-      bandCheckTick = ticks + BAND_WAIT_TICKS
+      if ((await $.session.surfaces()).includes('desktop')) {
+        // The desktop app keeps the panel open beside the chat.
+        await openPane($, 'auto')
+      } else {
+        // Elsewhere the label above the message box is the interface; the side
+        // panel stands in only where no app draws it within a few seconds.
+        bandCheckTick = ticks + BAND_WAIT_TICKS
+      }
     }
 
     return started
@@ -953,11 +961,18 @@ export const register: Register = on => {
     const size = e.viewport === undefined ? 'size unknown' : `${e.viewport.columns}x${e.viewport.rows}`
     attachedSurfaces.push(`${e.surface} (${size})`)
     trace(`attach: ${e.surface} ${e.clientId} ${size} fullscreen=${String(e.viewport?.isFullscreen)}`)
-    if (e.surface !== 'terminal' && !isTerminalSession && !hasBandRendered) {
-      bandCheckTick = ticks + BAND_WAIT_TICKS
+    const attached = await next(e)
+    try {
+      if (!isTerminalSession && e.surface === 'desktop') {
+        await openPane($, 'auto')
+      } else if (e.surface !== 'terminal' && !isTerminalSession && !hasBandRendered) {
+        bandCheckTick = ticks + BAND_WAIT_TICKS
+      }
+    } catch (error) {
+      trace(`attach open failed: ${error instanceof Error ? error.message : String(error)}`)
     }
 
-    return next(e)
+    return attached
   }).catch(($, e, next) => next(e))
 
   on('session.detach', ($, e, next) => {
@@ -1027,7 +1042,12 @@ export const register: Register = on => {
     // A prompt the person sent from idle is their own act: a panel the app held
     // back for want of width is placed now. A queued one would not count.
     trace(`prompt: origin=${String(origin)} meta=${String(e.isMeta)} queued=${e.turnId !== undefined} typedHere=${isTypedHere}`)
-    if (isTypedHere && e.turnId === undefined && !isTerminalSession && !hasBandRendered) {
+    if (
+      isTypedHere &&
+      e.turnId === undefined &&
+      !isTerminalSession &&
+      (!hasBandRendered || (await $.session.surfaces()).includes('desktop'))
+    ) {
       await openPane($, 'answer')
     }
     if (e.isMeta === true) {
@@ -1174,19 +1194,12 @@ export const register: Register = on => {
       return goAwayCommand($, e.args)
     }
     if (!isTerminalSession) {
-      await update($, expandedAtom, () => true)
       await update($, bandOpenAtom, () => 'presence')
-      if (word === 'open' || !hasBandRendered) {
+      // A phone over Remote Control gets the picker; anywhere else the panel opens.
+      if (word === 'open' || originOf(e.origin) !== 'bridge') {
         await openPane($, 'command')
 
-        return answer(`${statusSentence(p, now)} Presence side panel: ${lastOpen}.`)
-      }
-      // In the app the label above the message box is the interface; a phone over
-      // Remote Control also gets the picker.
-      if (originOf(e.origin) !== 'bridge') {
-        return answer(
-          `${statusSentence(p, now)} The Presence label above the message box is open. /presence open shows it as a side panel instead.`,
-        )
+        return answer(`${statusSentence(p, now)} Presence panel: ${lastOpen}.`)
       }
     }
 
@@ -1203,9 +1216,11 @@ export const register: Register = on => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  // The label above the message box: one row with a dropdown, on every app that
-  // draws the band (desktop, a phone over Remote Control, VS Code). The terminal
-  // keeps to its command and status line, and a survey has the band to itself.
+  // The label above the message box, on every app that draws the band (desktop,
+  // a phone over Remote Control, VS Code). Line one holds two titles, Presence and
+  // Away response, with the actions at the right; the open title's options sit in
+  // a framed box beneath, one section at a time. The terminal keeps to its
+  // commands and status line, and a survey has the band to itself.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.surface === 'terminal' || e.props.hasSurvey) {
       return next(e)
@@ -1222,102 +1237,162 @@ export const register: Register = on => {
     const profiles = await read($, profilesAtom)
     const response = responseFor(profiles, await read($, chatProfileAtom), await read($, chatResponseAtom))
     const open = await read($, bandOpenAtom)
-    const profileNames = [DEFAULT_PROFILE, ...Object.keys(profiles).filter(name => name !== DEFAULT_PROFILE)]
+    const isNarrow = e.props.bodyColumns < NARROW_COLUMNS
     const isAway = p.status === 'away'
     const minutesLeft = p.until === null ? undefined : Math.max(0, Math.ceil((p.until - now) / MINUTE))
-    const label = isAway
-      ? `Away${minutesLeft === undefined ? ', no timer' : ` · ${minutesLeft} min left`}`
+    const status = isAway
+      ? minutesLeft === undefined
+        ? 'Away'
+        : `Away · ${minutesLeft}${isNarrow ? 'm' : ' min left'}`
       : held.length > 0
         ? 'Back'
-        : 'At this device'
-
-    // Two titles on one line; the open one's options sit on the lines beneath.
-    const titles = (
-      <Box flexDirection="row" flexWrap="wrap" gap={2}>
-        <Button key="band-header" plain onPress={() => toggleBand($, 'presence')}>
-          <Text color={isAway ? 'warning' : 'success'}>{isAway ? '◐' : '●'}</Text>
-          <Text weight="semibold">{` Presence: ${label}`}</Text>
-          {held.length > 0 && <Text color="warning">{` · ${held.length} held`}</Text>}
-          <Text dimColor>{open === 'presence' ? ' ▾' : ' ▸'}</Text>
-        </Button>
-        <Button key="band-responses" plain onPress={() => toggleBand($, 'responses')}>
-          <Text dimColor>Away response: </Text>
-          <Text weight="semibold">{response.name}</Text>
-          <Text dimColor>{open === 'responses' ? ' ▾' : ' ▸'}</Text>
-        </Button>
-        {isAway && (
-          <Button
-            key="band-back"
-            variant="primary"
-            label="I'm back"
-            onPress={async () => {
-              await setHere($, 'panel')
-              await resumeIfIdle($)
-            }}
-          />
-        )}
-        {!isAway && held.length > 0 && !isBusy && (
-          <Button key="band-continue" variant="primary" label="Continue" onPress={() => resumeIfIdle($)} />
-        )}
+        : isNarrow
+          ? 'Here'
+          : 'At this device'
+    const heldNote = held.length > 0 ? ` · ${held.length} held` : ''
+    const dot = isAway ? '◐' : '●'
+    const presenceArrow = open === 'presence' ? '▾' : '▸'
+    const responseArrow = open === 'responses' ? '▾' : '▸'
+    const responseName = isNarrow ? 'Response' : 'Away response'
+    const profileNames = [DEFAULT_PROFILE, ...Object.keys(profiles).filter(name => name !== DEFAULT_PROFILE)]
+    // Every options row starts with a caption of one width, so the buttons line up.
+    const caption = (text: string) => (
+      <Box width={CAPTION_COLUMNS} flexShrink={0}>
+        <Text dimColor>{text}</Text>
       </Box>
     )
 
-    const presenceOptions = (
-      <Box flexDirection="column">
+    const titles = (
+      <Box flexDirection="row" flexWrap="wrap" alignItems="center" justifyContent="space-between" columnGap={2}>
+        <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={3}>
+          <Button
+            key="band-header"
+            plain
+            label={`${dot} Presence: ${status}${heldNote} ${presenceArrow}`}
+            onPress={() => toggleBand($, 'presence')}
+          >
+            <Box flexDirection="row">
+              <Text color={isAway ? 'warning' : 'success'}>{`${dot} `}</Text>
+              <Text dimColor>Presence: </Text>
+              <Text weight="semibold">{status}</Text>
+              {heldNote !== '' && <Text color="warning">{heldNote}</Text>}
+              <Text dimColor>{` ${presenceArrow}`}</Text>
+            </Box>
+          </Button>
+          <Button
+            key="band-responses"
+            plain
+            label={`${responseName}: ${response.name} ${responseArrow}`}
+            onPress={() => toggleBand($, 'responses')}
+          >
+            <Box flexDirection="row">
+              <Text dimColor>{`${responseName}: `}</Text>
+              <Text weight="semibold">{response.name}</Text>
+              <Text dimColor>{` ${responseArrow}`}</Text>
+            </Box>
+          </Button>
+        </Box>
+        <Box flexDirection="row" alignItems="center" columnGap={1}>
+          {isAway && (
+            <Button
+              key="band-back"
+              variant="primary"
+              label="I'm back"
+              onPress={async () => {
+                await setHere($, 'panel')
+                await resumeIfIdle($)
+              }}
+            />
+          )}
+          {!isAway && held.length > 0 && !isBusy && (
+            <Button key="band-continue" variant="primary" label="Continue" onPress={() => resumeIfIdle($)} />
+          )}
+          <Button key="band-panel" label={isNarrow ? 'Panel' : 'Open panel'} onPress={() => openPane($, 'command')} />
+        </Box>
+      </Box>
+    )
+
+    const presenceSection = (
+      <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1}>
         {isAway ? (
-          <Box flexDirection="row" flexWrap="wrap" gap={1}>
-            <Text dimColor>
-              {p.until === null ? `Away since ${formatClock(p.since)}` : `Back around ${formatClock(p.until)}`}
-            </Text>
+          <Box flexDirection="row" alignItems="center" columnGap={1}>
+            {caption(p.until === null ? 'Away since' : 'Back by')}
+            <Text>{formatClock(p.until ?? p.since)}</Text>
             {p.until !== null && (
               <Button key="band-extend" label={`+${EXTEND_MINUTES} min`} onPress={() => extendAway($, EXTEND_MINUTES)} />
             )}
           </Box>
         ) : (
-          <Box flexDirection="row" flexWrap="wrap" gap={1}>
-            <Text dimColor>Step away for</Text>
-            {PRESETS.map(minutes => (
-              <Button key={`band-away-${minutes}`} label={formatSpan(minutes)} onPress={() => setAway($, minutes, 'panel')} />
-            ))}
-            <Button key="band-away-open" label="No timer" onPress={() => setAway($, null, 'panel')} />
+          <Box flexDirection="row" alignItems="center" columnGap={1}>
+            {caption('Step away')}
+            <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} flexShrink={1}>
+              {PRESETS.map(minutes => (
+                <Button
+                  key={`band-away-${minutes}`}
+                  label={formatSpan(minutes)}
+                  onPress={() => setAway($, minutes, 'panel')}
+                />
+              ))}
+              <Button key="band-away-open" label="No timer" onPress={() => setAway($, null, 'panel')} />
+            </Box>
           </Box>
         )}
-        {held.slice(-3).map(item => (
-          <Text dimColor>{`• ${kindLabel(item.kind)}: ${item.summary} (${formatClock(item.at)})`}</Text>
-        ))}
-        {!isAway && held.length > 0 && (
-          <Button key="band-clear" plain dimColor label="Clear held list" onPress={() => clearHeld($)} />
+        {held.length > 0 && (
+          <Box flexDirection="row" alignItems="flex-start" columnGap={1}>
+            {caption(`Waiting (${held.length})`)}
+            <Box flexDirection="column" flexGrow={1} flexShrink={1}>
+              {held.slice(-3).map(item => (
+                <Text dimColor wrap="truncate-end">
+                  {`${kindLabel(item.kind)}: ${item.summary} · ${formatClock(item.at)}`}
+                </Text>
+              ))}
+              {held.length > 3 && <Text dimColor>{`and ${held.length - 3} more in the panel`}</Text>}
+            </Box>
+            {!isAway && <Button key="band-clear" label="Clear" onPress={() => clearHeld($)} />}
+          </Box>
         )}
       </Box>
     )
 
-    const responseOptions = (
-      <Box flexDirection="row" flexWrap="wrap" gap={1}>
-        <Text dimColor>Use</Text>
-        {response.name === 'This chat' && (
-          <Button key="band-profile-This chat" variant="primary" label="✓ This chat" onPress={() => openSettings($)} />
-        )}
-        {profileNames.map(name => (
-          <Button
-            key={`band-profile-${name}`}
-            label={name === response.name ? `✓ ${name}` : name}
-            variant={name === response.name ? 'primary' : 'secondary'}
-            onPress={() => chooseProfile($, name)}
-          />
-        ))}
-        <Button key="band-settings" plain dimColor label="Edit responses…" onPress={() => openSettings($)} />
+    const responsesSection = (
+      <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1}>
+        <Box flexDirection="row" alignItems="center" columnGap={1}>
+          {caption('Profile')}
+          <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} flexShrink={1}>
+            {response.name === 'This chat' && (
+              <Button key="band-profile-This chat" variant="primary" label="✓ This chat" onPress={() => openSettings($)} />
+            )}
+            {profileNames.map(name => (
+              <Button
+                key={`band-profile-${name}`}
+                label={name === response.name ? `✓ ${name}` : name}
+                variant={name === response.name ? 'primary' : 'secondary'}
+                onPress={() => chooseProfile($, name)}
+              />
+            ))}
+            <Button
+              key="band-settings"
+              plain
+              dimColor
+              label={isNarrow ? 'Edit…' : 'Edit responses…'}
+              onPress={() => openSettings($)}
+            />
+          </Box>
+        </Box>
       </Box>
     )
 
     return (
       <Box flexDirection="column">
         {titles}
-        {open === 'presence' && presenceOptions}
-        {open === 'responses' && responseOptions}
+        {open === 'presence' && presenceSection}
+        {open === 'responses' && responsesSection}
       </Box>
     )
   }).catch(($, e, next) => next(e))
 
+  // The side panel: a Presence tab with the controls, laid out in full, and an
+  // Away responses tab with the settings and what they mean.
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const seat = `${e.surface}/${e.props.placement}/${JSON.stringify(e.props.anchoredEdges ?? null)}`
     if (!tracedRenders.has(seat)) {
@@ -1329,7 +1404,6 @@ export const register: Register = on => {
     const now = Math.max(await read($, nowAtom), p.since)
     const held = await read($, heldAtom)
     const elsewhere = await read($, elsewhereAtom)
-    const isExpanded = await read($, expandedAtom)
     const isBusy = await read($, busyAtom)
     const isAway = p.status === 'away'
     const left = p.until === null ? undefined : Math.max(0, p.until - now)
@@ -1367,12 +1441,12 @@ export const register: Register = on => {
       )
     }
 
-    const tab = await read($, paneTabAtom)
+    const tab = (await read($, paneTabAtom)) === 'responses' ? 'responses' : 'presence'
     const tabs = (
       <Box flexDirection="row" gap={1}>
         {(
           [
-            ['status', 'Status'],
+            ['presence', 'Presence'],
             ['responses', 'Away responses'],
           ] as const
         ).map(([id, name]) => (
@@ -1394,28 +1468,23 @@ export const register: Register = on => {
       )
     }
 
-    const header = (
-      <Button key="header" plain onPress={() => update($, expandedAtom, value => !value)}>
-        {dot}
-        <Text weight="semibold">{` ${headline}`}</Text>
-        {held.length > 0 && <Text color="warning">{` · ${held.length} held`}</Text>}
-        <Text dimColor>{isExpanded ? ' ▾' : ' ▸'}</Text>
-      </Button>
-    )
-    if (!isExpanded) {
-      return (
-        <Box flexDirection="column" gap={1}>
-          {tabs}
-          {header}
-        </Box>
-      )
-    }
-
-    const awayBody = (
-      <Box flexDirection="column" gap={1}>
-        <Text dimColor>
-          {`Away since ${formatClock(p.since)}${p.until === null ? '' : ` · back around ${formatClock(p.until)}`}`}
+    const status = (
+      <Box flexDirection="column">
+        <Text>
+          {dot}
+          <Text weight="semibold">{` ${headline}`}</Text>
+          {held.length > 0 && <Text color="warning">{` · ${held.length} held`}</Text>}
         </Text>
+        <Text dimColor>
+          {isAway
+            ? `Away since ${formatClock(p.since)}${p.until === null ? '' : ` · back around ${formatClock(p.until)}`}`
+            : 'Claude can ask you for approvals and answers.'}
+        </Text>
+      </Box>
+    )
+
+    const awayControls = (
+      <Box flexDirection="column" gap={1}>
         {p.until !== null && left !== undefined && (
           <Progress
             label="Away timer"
@@ -1435,9 +1504,8 @@ export const register: Register = on => {
       </Box>
     )
 
-    const hereBody = (
-      <Box flexDirection="column" gap={1}>
-        <Text dimColor>Claude can ask you for approvals and answers.</Text>
+    const hereControls = (
+      <Box flexDirection="column">
         <Text>Step away for</Text>
         <Box flexDirection="row" flexWrap="wrap" gap={1}>
           {PRESETS.map(minutes => (
@@ -1465,12 +1533,7 @@ export const register: Register = on => {
         {!isAway && (
           <Box flexDirection="row" flexWrap="wrap" gap={1}>
             {!isBusy && (
-              <Button
-                key="continue"
-                variant="primary"
-                label="Continue"
-                onPress={() => resumeIfIdle($)}
-              />
+              <Button key="continue" variant="primary" label="Continue" onPress={() => resumeIfIdle($)} />
             )}
             <Button key="clear" label="Clear" onPress={() => clearHeld($)} />
           </Box>
@@ -1481,8 +1544,8 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column" gap={1}>
         {tabs}
-        {header}
-        {isAway ? awayBody : hereBody}
+        {status}
+        {isAway ? awayControls : hereControls}
         {heldBody}
         {elsewhere.length > 0 && (
           <Text dimColor>

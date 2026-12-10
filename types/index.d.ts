@@ -62,7 +62,6 @@ declare module 'claude-code' {
       held: Shaped<HeldRequest[]>
       elsewhere: Shaped<Elsewhere[]>
       told: Shaped<Told>
-      isExpanded: boolean
       isBusy: boolean
       isTerminal: boolean
       /** When the person last closed the panel by hand, ms since the epoch; 0 for never. */
@@ -75,7 +74,7 @@ declare module 'claude-code' {
       chatResponse: string
       /** Which section of the label is open: 'presence', 'responses', or '' for neither. */
       bandOpen: string
-      /** The side pane's open tab: 'status' or 'responses'. */
+      /** The side panel's open tab: 'presence' or 'responses'. */
       paneTab: string
     }
   }
