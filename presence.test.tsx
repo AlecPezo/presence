@@ -70,6 +70,7 @@ const engine = (on: On, surface: 'desktop' | 'terminal' = 'desktop') => {
   on('session.surfaces', () => ({ value: [surface] }))
   on('session.info', () => ({ value: { transcriptPath: '' } }))
   on('command.register', (_, e) => ({ value: { command: e.name } as never }))
+  on('tool.register', (_, e) => ({ value: { tool: `mcp__presence__${e.name}` } as never }))
   on('ui.open', (_, e) => {
     world.opened.push(e.id)
 
@@ -344,5 +345,56 @@ test('no side panel where the label is drawn', async ($, on) => {
   const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
   await clock.advance(9_000)
   expect(world.opened).toEqual([])
+  await band.unmount()
+})
+
+test('the model can queue items while away, and they come back when the person returns', async ($, on) => {
+  const { clock, world } = engine(on)
+  await start($)
+  await $.command.run({ command: 'away', args: '30m' })
+
+  const queued = await $.tool.call({
+    tool: 'mcp__presence__queue_for_user',
+    item: 'Which database should the new service use?',
+    needs: 'decision',
+  } as never)
+  expect(JSON.stringify(queued)).toContain('Queued')
+
+  await $.command.run({ command: 'back', args: '' })
+  await clock.advance(1_000)
+  expect(world.submitted.at(-1)).toContain('Which database should the new service use?')
+})
+
+test('away responses: Default by default, a profile per chat, and a chat-only response', async ($, on) => {
+  const { world } = engine(on)
+  await start($)
+  const shown = await $.command.run({ command: 'presence', args: 'response' })
+  expect(shown.text).toContain('"Default"')
+
+  await $.command.run({ command: 'presence', args: 'response use Pause' })
+  await $.command.run({ command: 'away', args: '30m' })
+  await $.prompt.submit({ text: 'Keep going on the parser.' })
+  expect(world.contexts.at(-1)?.join('\n')).toContain('("Pause")')
+
+  await $.command.run({ command: 'presence', args: 'response chat Only refactor; no new features.' })
+  await $.prompt.submit({ text: 'Next step.' })
+  expect(world.contexts.at(-1)?.join('\n')).toContain('Only refactor; no new features.')
+
+  await $.command.run({ command: 'presence', args: 'response edit Night: Run the long test suite and report.' })
+  const board = world.files.get(BOARD)?.text ?? ''
+  expect(board).toContain('Night')
+  expect(board).toContain('Default')
+})
+
+test('the label offers the away responses dropdown', async ($, on) => {
+  engine(on)
+  await start($)
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await band.press({ key: 'band-responses' })
+  expect(await band.find({ type: 'Text', text: /"Default":/ })).toBeDefined()
+  await band.press({ key: 'band-profile-Plan only' })
+  expect(await band.find({ type: 'Text', text: /"Plan only":/ })).toBeDefined()
+  await band.input({ key: 'band-chat-response', text: 'Write docs only.' })
+  expect(await band.find({ type: 'Text', text: /"This chat": Write docs only\./ })).toBeDefined()
   await band.unmount()
 })

@@ -23,8 +23,13 @@ import {
   statusSentence,
   summarize,
   toldOf,
+  DEFAULT_PROFILE,
+  STARTER_PROFILES,
+  parseProfile,
+  responseFor,
+  resumeText,
 } from './core'
-import type { Board } from './core'
+import type { Board, Response } from './core'
 
 type Dollar = EngineInterface
 
@@ -36,8 +41,8 @@ const EXTEND_MINUTES = 15
 const AUTO_BACK_AFTER_MS = 3 * MINUTE
 const MAX_HELD = 30
 const STALE_HELD_MS = 12 * 60 * MINUTE
-const RESUME_TEXT =
-  "I'm back at my device. Go ahead and ask me for what you held while I was away."
+/** The tool the model calls to leave the person an item while they're away. */
+const QUEUE_TOOL = 'queue_for_user'
 
 // Change a tag when its value's fields change: it declines what an earlier
 // version stored, which outlives a reload.
@@ -49,7 +54,14 @@ const heldAtom = atom({ plugin: 'presence', key: 'held' } as const, [], { shape:
 const elsewhereAtom = atom({ plugin: 'presence', key: 'elsewhere' } as const, [], {
   shape: 'elsewhere-1',
 })
-const toldAtom = atom({ plugin: 'presence', key: 'told' } as const, NOT_TOLD, { shape: 'told-1' })
+const toldAtom = atom({ plugin: 'presence', key: 'told' } as const, NOT_TOLD, { shape: 'told-2' })
+const profilesAtom = atom({ plugin: 'presence', key: 'profiles' } as const, { ...STARTER_PROFILES }, {
+  shape: 'profiles-1',
+})
+// This chat's own choice, kept with the conversation so a resume brings it back.
+const chatProfileAtom = atom({ plugin: 'presence', key: 'chatProfile' } as const, '')
+const chatResponseAtom = atom({ plugin: 'presence', key: 'chatResponse' } as const, '')
+const responsesOpenAtom = atom({ plugin: 'presence', key: 'isResponsesOpen' } as const, false)
 const expandedAtom = atom({ plugin: 'presence', key: 'isExpanded' } as const, false)
 const busyAtom = atom({ plugin: 'presence', key: 'isBusy' } as const, false)
 const terminalAtom = atom({ plugin: 'presence', key: 'isTerminal' } as const, false)
@@ -66,8 +78,8 @@ let project = 'this chat'
 /** The `since` of the away this session last sent a notification for. */
 let notifiedFor = -1
 let statusLine: string | undefined
-/** Set when the person came back to an idle chat holding requests: the ticker asks Claude to go on. */
-let isResumeWanted = false
+/** Set when the person came back to an idle chat with things waiting: the ticker sends this prompt. */
+let resumePrompt: string | undefined
 /** The revision this session last wrote, to tell its own changes from another chat's or the timer's. */
 let writtenRev = -1
 /** The presence this load last mirrored, so a tick that finds no change touches no state. */
@@ -174,12 +186,29 @@ const updateBoard = async (
   return undefined
 }
 
+/** The profiles this load last mirrored from the board, to redraw and re-tell only on a change. */
+let seenProfiles = ''
+
+const adoptProfiles = async ($: Dollar, profiles: Record<string, string>): Promise<void> => {
+  const text = JSON.stringify(profiles)
+  if (text === seenProfiles) {
+    return
+  }
+  seenProfiles = text
+  await update($, profilesAtom, () => profiles)
+}
+
+/** The away response this chat follows now: its own, else its profile, else Default. */
+const currentResponse = async ($: Dollar): Promise<Response> =>
+  responseFor(await read($, profilesAtom), await read($, chatProfileAtom), await read($, chatResponseAtom))
+
 /** Reads the shared presence; an away whose timer ran out turns back to here. */
 const readShared = async ($: Dollar, at?: number): Promise<Presence> => {
   const got = await readBoard($)
   if (got === undefined) {
     return seen ?? DEFAULT_PRESENCE
   }
+  await adoptProfiles($, got.board.profiles)
   const p = got.board.presence
   if (p.status !== 'away' || p.until === null) {
     return p
@@ -256,19 +285,17 @@ const adopt = async ($: Dollar, p: Presence, at?: number): Promise<void> => {
     const held = await read($, heldAtom)
     if (held.length > 0) {
       await update($, expandedAtom, () => true)
-      // The chat where the person said so asks again by itself; the others say what they hold.
       if (p.by === 'timer') {
+        // Presumed back, not seen: say what waits, and let the person start it.
         await notify(
           $,
-          `Your away timer ended. Claude is holding ${plural(held.length, 'request')} in ${project}.`,
+          `Your away timer ended. ${plural(held.length, 'item')} waiting for you in ${project}.`,
           'back',
         )
-      } else if (p.rev !== writtenRev) {
-        await notify(
-          $,
-          `Welcome back. Claude is holding ${plural(held.length, 'request')} in ${project}: open that chat and press Continue.`,
-          'back',
-        )
+      } else {
+        // The person said they're back: every idle chat with something waiting
+        // presents it now, so they can answer at once. A running one is told.
+        await resumeIfIdle($)
       }
     }
   }
@@ -287,12 +314,18 @@ const tellIfRunning = async ($: Dollar, p: Presence, now: number): Promise<void>
   if (!(await read($, busyAtom))) {
     return
   }
-  const note = noteFor(await read($, toldAtom), p, now)
+  const response = await currentResponse($)
+  const note = noteFor(await read($, toldAtom), p, now, response)
   if (note === undefined) {
     return
   }
-  await update($, toldAtom, () => toldOf(p))
+  await update($, toldAtom, () => toldOf(p, response))
   await appendNote($, note)
+}
+
+/** After this chat's response changed: a running chat hears it now, an idle one with its next prompt. */
+const retellResponse = async ($: Dollar): Promise<void> => {
+  await tellIfRunning($, seen ?? (await readShared($)), await $.clock.now())
 }
 
 // ---- held requests ----------------------------------------------------------------
@@ -344,7 +377,13 @@ const holdIfAway = async ($: Dollar, tool: string, input: unknown): Promise<stri
     at: now,
   }
   const held = await update($, heldAtom, list => [...list, item].slice(-MAX_HELD))
-  await update($, toldAtom, () => toldOf(p))
+  // A chat that hasn't had the away note yet (and the response to follow) gets it now.
+  const response = await currentResponse($)
+  const note = noteFor(await read($, toldAtom), p, now, response)
+  if (note !== undefined) {
+    await update($, toldAtom, () => toldOf(p, response))
+    await appendNote($, note)
+  }
   await publishHeld($, held)
   await refreshStatusLine($)
   if (notifiedFor !== p.since) {
@@ -365,18 +404,40 @@ const resumeIfIdle = async ($: Dollar): Promise<boolean> => {
   if (held.length === 0 || (await read($, busyAtom))) {
     return false
   }
+  resumePrompt = resumeText(held)
   await clearHeld($)
-  isResumeWanted = true
 
   return true
 }
 
 const resumeIfWanted = async ($: Dollar): Promise<void> => {
-  if (!isResumeWanted || (await read($, busyAtom))) {
+  if (resumePrompt === undefined || (await read($, busyAtom))) {
     return
   }
-  isResumeWanted = false
-  void $.prompt.submit({ text: RESUME_TEXT, asUser: true }).catch(() => undefined)
+  const text = resumePrompt
+  resumePrompt = undefined
+  void $.prompt.submit({ text, asUser: true }).catch(() => undefined)
+}
+
+/** The model's own queue: an item it leaves the person while they're away, shown when they return. */
+const queueForUser = async ($: Dollar, item: string, needs: string): Promise<string> => {
+  const now = await $.clock.now()
+  const p = await readShared($, now)
+  const entry: HeldRequest = {
+    id: `${now}-${Math.floor(Math.random() * 1_000_000)}`,
+    kind: 'queued',
+    tool: QUEUE_TOOL,
+    summary: `${needs === '' ? '' : `${needs}: `}${item}`.replace(/\s+/g, ' ').trim().slice(0, 200),
+    at: now,
+  }
+  const held = await update($, heldAtom, list => [...list, entry].slice(-MAX_HELD))
+  await publishHeld($, held)
+  await refreshStatusLine($)
+  if (p.status !== 'away') {
+    return 'Queued. The user is at their device right now, so you can also ask them directly.'
+  }
+
+  return `Queued (${held.length} waiting). It will be shown to the user, and handed back to you, as soon as they are back. Carry on with what doesn't need them.`
 }
 
 const refreshElsewhere = async ($: Dollar): Promise<void> => {
@@ -533,6 +594,142 @@ const registerCommands = async ($: Dollar): Promise<void> => {
     description: 'Mark yourself back at this device; Claude asks for anything it held',
     immediate: true,
   })
+  await registerQueueTool($)
+}
+
+/** The model's queue tool; Presence works without it where a host refuses tools. */
+const registerQueueTool = async ($: Dollar): Promise<void> => {
+  try {
+    await registerQueueToolUnguarded($)
+  } catch (error) {
+    trace(`queue tool not registered: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+const registerQueueToolUnguarded = async ($: Dollar): Promise<void> => {
+  await $.tool.register({
+    name: QUEUE_TOOL,
+    title: 'Queue for user',
+    description:
+      'Leave the user an item that needs them: a question, a decision, an approval or something to review. ' +
+      'Use it while the user is away (a [Presence] note says so) instead of waiting or asking: the item is shown to them, ' +
+      'and handed back to you, as soon as they are back. Keep each item one short, self-contained line.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        item: { type: 'string', description: 'What you need from the user, in one short self-contained line.' },
+        needs: {
+          type: 'string',
+          enum: ['decision', 'approval', 'answer', 'review'],
+          description: 'What kind of input it needs.',
+        },
+      },
+      required: ['item'],
+      additionalProperties: false,
+    },
+    isDeferred: false,
+    isConcurrencySafe: true,
+  })
+}
+
+/** `/presence response ...`: the away response, from any surface that types commands. */
+const responseCommand = async ($: Dollar, args: string): Promise<CommandAnswer> => {
+  const [verb = '', ...rest] = args.trim().split(/\s+/)
+  const word = verb.toLowerCase()
+  const value = rest.join(' ').trim()
+  const profiles = await read($, profilesAtom)
+  const names = Object.keys(profiles)
+  const show = async (): Promise<string> => {
+    const now = await currentResponse($)
+
+    return `This chat's away response is "${now.name}": ${now.text}\nProfiles: ${names.join(', ')}.\nUse: /presence response use <profile> | chat <text> | clear | edit <profile>: <text> | delete <profile>`
+  }
+  if (word === '' || word === 'show') {
+    return answer(await show())
+  }
+  if (word === 'use') {
+    const name = names.find(one => one.toLowerCase() === value.toLowerCase())
+    if (name === undefined) {
+      return answer(`No profile named "${value}". Profiles: ${names.join(', ')}.`)
+    }
+    await chooseProfile($, name)
+
+    return answer(await show())
+  }
+  if (word === 'chat') {
+    if (value === '') {
+      return answer('Give the text: /presence response chat <what Claude should do while you are away>')
+    }
+    await setChatResponse($, value)
+
+    return answer(await show())
+  }
+  if (word === 'clear') {
+    await setChatResponse($, '')
+
+    return answer(await show())
+  }
+  if (word === 'edit') {
+    const profile = parseProfile(value)
+    if (profile === undefined) {
+      return answer('Write it as: /presence response edit <profile>: <text>')
+    }
+    await saveProfile($, profile.name, profile.text)
+
+    return answer(`Saved "${profile.name}" for every chat. ${await show()}`)
+  }
+  if (word === 'delete') {
+    if (value.toLowerCase() === DEFAULT_PROFILE.toLowerCase()) {
+      return answer('The Default profile can be edited but not deleted.')
+    }
+    await deleteProfile($, value)
+
+    return answer(await show())
+  }
+
+  return answer(await show())
+}
+
+/** This chat follows `name` (Default: back to the default), and drops its own text. */
+const chooseProfile = async ($: Dollar, name: string): Promise<void> => {
+  await update($, chatProfileAtom, () => (name === DEFAULT_PROFILE ? '' : name), { lasts: 'transcript' })
+  await update($, chatResponseAtom, () => '', { lasts: 'transcript' })
+  await retellResponse($)
+}
+
+/** A response for this chat alone; empty goes back to its profile. */
+const setChatResponse = async ($: Dollar, text: string): Promise<void> => {
+  await update($, chatResponseAtom, () => text.trim().slice(0, 2000), { lasts: 'transcript' })
+  await retellResponse($)
+}
+
+/** Creates or edits a profile for every chat on this machine. */
+const saveProfile = async ($: Dollar, name: string, text: string): Promise<void> => {
+  const board = await updateBoard($, current => ({
+    ...current,
+    profiles: { ...current.profiles, [name]: text.trim().slice(0, 2000) },
+  }))
+  if (board !== undefined) {
+    await adoptProfiles($, board.profiles)
+  }
+  await retellResponse($)
+}
+
+const deleteProfile = async ($: Dollar, name: string): Promise<void> => {
+  const board = await updateBoard($, current => {
+    const key = Object.keys(current.profiles).find(one => one.toLowerCase() === name.toLowerCase())
+    if (key === undefined || key === DEFAULT_PROFILE) {
+      return undefined
+    }
+
+    return { ...current, profiles: Object.fromEntries(Object.entries(current.profiles).filter(([one]) => one !== key)) }
+  })
+  if (board !== undefined) {
+    await adoptProfiles($, board.profiles)
+  }
+  if ((await read($, chatProfileAtom)).toLowerCase() === name.toLowerCase()) {
+    await chooseProfile($, DEFAULT_PROFILE)
+  }
 }
 
 /** Where a prompt or command came from; the engine stamps it, but read it as possibly absent. */
@@ -598,7 +795,8 @@ const goAwayCommand = async ($: Dollar, args: string): Promise<CommandAnswer> =>
 const comeBackCommand = async ($: Dollar): Promise<CommandAnswer> => {
   const held = await read($, heldAtom)
   await setHere($, 'command')
-  const hasResumed = await resumeIfIdle($)
+  // Coming back sends this chat's waiting items to Claude by itself, when it's idle.
+  const hasResumed = resumePrompt !== undefined || (await resumeIfIdle($))
 
   return answer(await backText($, held, hasResumed))
 }
@@ -729,7 +927,11 @@ export const register: Register = on => {
       p = await setHere($, 'prompt')
       $.ui.toast("Welcome back. You were marked away, so Presence now shows you're at this device.")
     }
-    if (p.status === 'here' && isTypedHere) {
+    // Back and typing while things still wait: they ride along with this message.
+    const extra: string[] = []
+    const waiting = await read($, heldAtom)
+    if (p.status === 'here' && isTypedHere && waiting.length > 0) {
+      extra.push(`[Presence] Still waiting for the user from while they were away:\n${heldLines(waiting)}\nPresent these briefly alongside your answer.`)
       await clearHeld($)
     }
     // A prompt the person sent from idle is their own act: a panel the app held
@@ -742,12 +944,18 @@ export const register: Register = on => {
       return next(e)
     }
     const told = await read($, toldAtom)
-    const note = noteFor(told, p, now)
-    if (note === undefined) {
+    const response = await currentResponse($)
+    const note = noteFor(told, p, now, response)
+    if (note === undefined && extra.length === 0) {
       return next(e)
     }
-    await update($, toldAtom, () => toldOf(p))
-    const entered = await next({ ...e, context: [...(e.context ?? []), note] })
+    if (note !== undefined) {
+      await update($, toldAtom, () => toldOf(p, response))
+    }
+    const entered = await next({
+      ...e,
+      context: [...(e.context ?? []), ...(note === undefined ? [] : [note]), ...extra],
+    })
     if (entered.drop !== undefined) {
       await update($, toldAtom, () => told)
     }
@@ -764,9 +972,10 @@ export const register: Register = on => {
     }
     const p = await readShared($)
     await adopt($, p)
-    const note = noteFor(await read($, toldAtom), p, await $.clock.now())
+    const response = await currentResponse($)
+    const note = noteFor(await read($, toldAtom), p, await $.clock.now(), response)
     if (note !== undefined) {
-      await update($, toldAtom, () => toldOf(p))
+      await update($, toldAtom, () => toldOf(p, response))
       await appendNote($, note)
     }
 
@@ -830,9 +1039,24 @@ export const register: Register = on => {
 
   on('command.run', { command: 'back' }, $ => comeBackCommand($))
 
+  // The model's queue: answered here, ahead of any permission prompt, since it only records a line.
+  on('tool.call', { tool: `mcp__presence__${QUEUE_TOOL}` }, async ($, e) => {
+    const input = e as unknown as { item?: unknown; needs?: unknown }
+    const item = typeof input.item === 'string' ? input.item : ''
+    if (item.trim() === '') {
+      return { deny: 'Give the item: one short line saying what you need from the user.' }
+    }
+    const needs = typeof input.needs === 'string' ? input.needs : ''
+
+    return { result: { message: await queueForUser($, item, needs) } }
+  })
+
   on('command.run', { command: 'presence' }, async ($, e) => {
     const [verb = '', ...rest] = e.args.trim().split(/\s+/)
     const word = verb.toLowerCase()
+    if (word === 'response' || word === 'responses') {
+      return responseCommand($, rest.join(' '))
+    }
     if (word === 'away') {
       return goAwayCommand($, rest.join(' '))
     }
@@ -894,12 +1118,17 @@ export const register: Register = on => {
       hasBandRendered = true
       trace(`label drawn on ${e.surface}`)
     }
-    const { Box, Button, Text } = $.ui.resolve(e)
+    const { Box, Button, Input, Text } = $.ui.resolve(e)
     const p = await read($, presenceAtom)
     const now = Math.max(await read($, nowAtom), p.since)
     const held = await read($, heldAtom)
     const isExpanded = await read($, expandedAtom)
     const isBusy = await read($, busyAtom)
+    const profiles = await read($, profilesAtom)
+    const chatResponse = await read($, chatResponseAtom)
+    const response = responseFor(profiles, await read($, chatProfileAtom), chatResponse)
+    const isResponsesOpen = await read($, responsesOpenAtom)
+    const profileNames = [DEFAULT_PROFILE, ...Object.keys(profiles).filter(name => name !== DEFAULT_PROFILE)]
     const isAway = p.status === 'away'
     const minutesLeft = p.until === null ? undefined : Math.max(0, Math.ceil((p.until - now) / MINUTE))
     const label = isAway
@@ -931,7 +1160,65 @@ export const register: Register = on => {
           {!isAway && held.length > 0 && !isBusy && (
             <Button key="band-continue" variant="primary" label="Continue" onPress={() => resumeIfIdle($)} />
           )}
+          <Button
+            key="band-responses"
+            plain
+            onPress={async () => {
+              await update($, responsesOpenAtom, value => !value)
+            }}
+          >
+            <Text dimColor>Away response: </Text>
+            <Text weight="semibold">{response.name}</Text>
+            <Text dimColor>{isResponsesOpen ? ' ▾' : ' ▸'}</Text>
+          </Button>
         </Box>
+        {isResponsesOpen && (
+          <Box flexDirection="column">
+            <Box flexDirection="row" flexWrap="wrap" gap={1}>
+              {profileNames.map(name => (
+                <Button
+                  key={`band-profile-${name}`}
+                  label={name === response.name ? `✓ ${name}` : name}
+                  variant={name === response.name ? 'primary' : 'secondary'}
+                  onPress={() => chooseProfile($, name)}
+                />
+              ))}
+            </Box>
+            <Text dimColor>{`"${response.name}": ${response.text}`}</Text>
+            <Input
+              key="band-chat-response"
+              label="This chat only: "
+              placeholder="What Claude should do in this chat while you're away (Enter to save, empty to clear)"
+              value={chatResponse}
+              submitLabel="save"
+              onSubmit={value => setChatResponse($, value)}
+            />
+            <Input
+              key="band-edit-profile"
+              label="Edit for every chat: "
+              placeholder={`${response.name === 'This chat' ? DEFAULT_PROFILE : response.name}: new text (or New name: text to add a profile)`}
+              submitLabel="save"
+              onSubmit={value => {
+                const typed = parseProfile(value)
+                if (typed !== undefined) {
+                  return saveProfile($, typed.name, typed.text)
+                }
+                const name = response.name === 'This chat' ? DEFAULT_PROFILE : response.name
+
+                return value.trim() === '' ? undefined : saveProfile($, name, value)
+              }}
+            />
+            {response.name !== DEFAULT_PROFILE && response.name !== 'This chat' && (
+              <Button
+                key="band-delete-profile"
+                plain
+                dimColor
+                label={`Delete "${response.name}" profile`}
+                onPress={() => deleteProfile($, response.name)}
+              />
+            )}
+          </Box>
+        )}
         {isExpanded && !isAway && (
           <Box flexDirection="row" flexWrap="wrap" gap={1}>
             <Text dimColor>Step away for</Text>

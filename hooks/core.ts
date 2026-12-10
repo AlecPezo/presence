@@ -49,14 +49,75 @@ export const asHeldRecord = (value: unknown): HeldRecord | undefined => {
 }
 
 /** What the model believes before it is told anything: the person is here. */
-export const NOT_TOLD: Told = { status: 'here', until: null }
+export const NOT_TOLD: Told = { status: 'here', until: null, response: '' }
 
-export const toldOf = (p: Presence): Told => ({ status: p.status, until: p.until })
+export const toldOf = (p: Presence, response: Response): Told => ({
+  status: p.status,
+  until: p.until,
+  response: p.status === 'away' ? response.text : '',
+})
 
-/** What the shared file holds: the person's presence, and each running chat's held count. */
-export type Board = { presence: Presence; held: Record<string, HeldRecord> }
+/** The profile every chat follows unless it picks another or has its own response. */
+export const DEFAULT_PROFILE = 'Default'
 
-export const emptyBoard = (): Board => ({ presence: DEFAULT_PRESENCE, held: {} })
+/** The profiles a new board starts with; the person edits, adds and removes them. */
+export const STARTER_PROFILES: Readonly<Record<string, string>> = {
+  [DEFAULT_PROFILE]:
+    "Keep going with everything that doesn't need me. Make reasonable, reversible choices where you can and note each one. " +
+    "Don't start anything destructive or hard to undo (deleting data, force-pushing, deploying, spending money). " +
+    "Queue each question, decision or approval for me with queue_for_user, and end your turn with a short summary of what's waiting.",
+  Pause:
+    'Finish the step you are on, leave the work in a clean state, queue anything still open with queue_for_user, and stop until I am back.',
+  'Plan only':
+    "Don't change any files. Read, investigate and write up a plan, and queue the decisions that need me with queue_for_user.",
+  'Push on':
+    'Keep working at full speed. Decide anything reversible yourself and keep a list of the choices you made. Only queue what truly needs my approval.',
+}
+
+/** The away response a chat follows: which profile (or `This chat`) and its text. */
+export type Response = { name: string; text: string }
+
+/** This chat's own response, else its chosen profile, else Default. */
+export const responseFor = (
+  profiles: Readonly<Record<string, string>>,
+  chatProfile: string,
+  chatResponse: string,
+): Response => {
+  if (chatResponse.trim() !== '') {
+    return { name: 'This chat', text: chatResponse.trim() }
+  }
+  const name = chatProfile !== '' && profiles[chatProfile] !== undefined ? chatProfile : DEFAULT_PROFILE
+
+  return { name, text: profiles[name] ?? STARTER_PROFILES[DEFAULT_PROFILE] ?? '' }
+}
+
+/** What the shared file holds: the presence, each running chat's held count, and the response profiles. */
+export type Board = {
+  presence: Presence
+  held: Record<string, HeldRecord>
+  profiles: Record<string, string>
+}
+
+export const emptyBoard = (): Board => ({ presence: DEFAULT_PRESENCE, held: {}, profiles: { ...STARTER_PROFILES } })
+
+const asProfiles = (value: unknown): Record<string, string> => {
+  const profiles: Record<string, string> = {}
+  if (typeof value === 'object' && value !== null) {
+    for (const [name, text] of Object.entries(value)) {
+      if (typeof text === 'string' && name.trim() !== '' && text.trim() !== '') {
+        profiles[name] = text
+      }
+    }
+  }
+  if (Object.keys(profiles).length === 0) {
+    return { ...STARTER_PROFILES }
+  }
+  if (profiles[DEFAULT_PROFILE] === undefined) {
+    profiles[DEFAULT_PROFILE] = STARTER_PROFILES[DEFAULT_PROFILE] ?? ''
+  }
+
+  return profiles
+}
 
 export const asBoard = (value: unknown): Board => {
   if (typeof value !== 'object' || value === null) {
@@ -73,7 +134,19 @@ export const asBoard = (value: unknown): Board => {
     }
   }
 
-  return { presence: asPresence(stored.presence), held }
+  return { presence: asPresence(stored.presence), held, profiles: asProfiles(stored.profiles) }
+}
+
+/** `Name: text` as a profile; undefined when there is no name or no text. */
+export const parseProfile = (typed: string): Response | undefined => {
+  const at = typed.indexOf(':')
+  if (at < 1) {
+    return undefined
+  }
+  const name = typed.slice(0, at).trim().slice(0, 40)
+  const text = typed.slice(at + 1).trim()
+
+  return name === '' || text === '' ? undefined : { name, text }
 }
 
 export const isSamePresence = (a: Presence, b: Presence): boolean =>
@@ -152,7 +225,17 @@ export const kindFor = (tool: string): HeldKind =>
   tool === 'AskUserQuestion' ? 'question' : tool === 'ExitPlanMode' ? 'plan' : 'permission'
 
 export const kindLabel = (kind: HeldKind): string =>
-  kind === 'question' ? 'Question' : kind === 'plan' ? 'Plan approval' : 'Approval'
+  kind === 'question' ? 'Question' : kind === 'plan' ? 'Plan approval' : kind === 'queued' ? 'Queued' : 'Approval'
+
+/** The prompt an idle chat gets when the person is back and it has things waiting for them. */
+export const resumeText = (held: readonly HeldRequest[]): string => {
+  const list = held
+    .slice(-12)
+    .map(item => `- ${kindLabel(item.kind)}: ${item.summary}`)
+    .join('\n')
+
+  return `I'm back at my device. Here is what was waiting for me:\n${list}\nPresent these as one short list I can answer at once, ask again for anything that was held, then carry on.`
+}
 
 const clip = (text: string, length = 90): string => {
   const line = text.replace(/\s+/g, ' ').trim()
@@ -219,21 +302,30 @@ const backBy = (p: Presence, now: number): string =>
     ? 'no return time set'
     : `expected back around ${formatClock(p.until)}, ${roughLeft(p.until - now)} from now`
 
+const QUEUE_HINT =
+  'To leave them a question, decision, approval or review, call the queue_for_user tool: it is shown to them, and handed back to you, as soon as they return.'
+
+const RETURN_ASK =
+  'Present everything waiting for them (what you queued, what was held, and the choices you made on your own) as one short list they can answer at once, then carry on.'
+
 /** The model's note about where the person stands, or undefined when it already knows. */
-export const noteFor = (told: Told, p: Presence, now: number): string | undefined => {
+export const noteFor = (told: Told, p: Presence, now: number, response: Response): string | undefined => {
   if (p.status === 'away') {
-    if (told.status === 'away' && told.until === p.until) {
+    const isResponseNew = told.response !== response.text
+    if (told.status === 'away' && told.until === p.until && !isResponseNew) {
       return undefined
     }
+    const follow = `While they are away, follow their away response ("${response.name}"): ${response.text}`
     if (told.status === 'away') {
-      return `[Presence] The user is still away from their device; their return time changed (${backBy(p, now)}). Requests that need them are still being held.`
+      const when = told.until === p.until ? '' : ` Their return time changed (${backBy(p, now)}).`
+
+      return `[Presence] The user is still away from their device.${when}${isResponseNew ? ` ${follow}` : ''} Requests that need them are still being held.`
     }
 
     return (
       `[Presence] The user has stepped away from their device (since ${formatClock(p.since)}, ${backBy(p, now)}). ` +
       'Until they are back, anything that needs them (permission prompts, AskUserQuestion, plan approval) is held automatically and not shown to them. ' +
-      "Keep going with the work that doesn't need them and don't stop just to wait; collect what does need them and ask once they're back. " +
-      'You will get a note when they return.'
+      `${follow} ${QUEUE_HINT} You will get a note when they return.`
     )
   }
   if (told.status !== 'away') {
@@ -241,15 +333,15 @@ export const noteFor = (told: Told, p: Presence, now: number): string | undefine
   }
 
   return p.by === 'timer'
-    ? "[Presence] The user's away timer has ended, so they are probably back at their device (not confirmed). Permission prompts and questions will be shown to them again; if you held anything for them, ask for it now."
-    : '[Presence] The user is back at their device and can answer permission prompts and questions again. If you held anything for them while they were away, ask for it now.'
+    ? `[Presence] The user's away timer has ended, so they are probably back at their device (not confirmed). Permission prompts and questions will be shown to them again. ${RETURN_ASK}`
+    : `[Presence] The user is back at their device and can answer permission prompts and questions again. ${RETURN_ASK}`
 }
 
 /** What the model reads in place of a held call's result. */
 export const holdReason = (kind: HeldKind, p: Presence, now: number): string => {
   const head = `[Presence] The user is away from their device (${backBy(p, now)}).`
   if (kind === 'question') {
-    return `${head} This question was not shown to them. If a reasonable default exists, go with it and say which you chose; otherwise keep the question and ask it when they are back (you will get a note). Don't stop just to wait.`
+    return `${head} This question was not shown to them but is queued for when they are back. If a reasonable, reversible default exists, go with it and say which you chose; otherwise leave it queued. Don't stop just to wait.`
   }
   if (kind === 'plan') {
     return `${head} The plan was not shown for approval. Keep it ready and ask for approval again when they are back (you will get a note).`

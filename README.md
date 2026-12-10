@@ -12,9 +12,21 @@ Tell Claude whether you're at your device. While you're away, anything that need
 
 - A permission prompt or question is answered for you with a note: you're away, and when you're expected back. Claude keeps working on what doesn't need you and collects the rest. Nothing is ever approved for you.
 - Held requests show in the row's dropdown, and other chats' panels count them. You get one notification per chat.
-- When you come back (**I'm back**, `/back`, or typing a prompt 3+ minutes after stepping away), every running chat is told. The chat where you said so asks again for what it held; other chats that held something notify you and show **Continue**.
-- When the timer runs out you're presumed back, and chats that held requests notify you.
+- Claude can also queue items for you itself (a question, decision, approval or review) with its `queue_for_user` tool, instead of stopping to wait.
+- When you come back (**I'm back**, `/back`, or typing a prompt 3+ minutes after stepping away), every chat is told. Each idle chat with something waiting presents it at once as one short list you can answer; a running chat folds it into its work. If you just type a message, what's waiting rides along with it.
+- When the timer runs out you're presumed back, and chats with something waiting notify you.
 - In auto mode the classifier still approves what it can: only what would reach you is held.
+
+## Away responses
+
+What Claude does while you're away is up to you. Next to the Presence tab, **Away response** opens a dropdown:
+
+- **Default** applies to every chat unless you choose otherwise. Edit its text to change the default everywhere.
+- **Profiles** (Default, Pause, Plan only, Push on, and any you add) are shared by all chats. Pick one for the current chat only.
+- **This chat only:** type a response that applies to this chat alone, over any profile. Clear it to go back.
+- Add a profile by typing `Name: what Claude should do` in the edit field.
+
+From the terminal or a phone: `/presence response` shows it; `/presence response use Pause`, `/presence response chat <text>`, `/presence response clear`, `/presence response edit <profile>: <text>`, `/presence response delete <profile>`.
 
 Status is per machine: every running chat on this computer shares it (kept in `~/.claude/presence/shared.json`), and idle chats are left alone until they run again.
 
