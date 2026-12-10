@@ -1,0 +1,6 @@
+﻿{
+  "name": "presence-plugin",
+  "description": "Presence for Claude Code: tell Claude whether you're at your device.",
+  "owner": { "name": "Presence author" },
+  "plugins": [{ "name": "presence", "source": "./" }]
+}

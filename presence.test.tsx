@@ -1,0 +1,348 @@
+import type { On } from 'claude-code'
+import { expect, mock, test } from 'claude-code/testing'
+
+import { parseDuration } from './hooks/core'
+
+const MINUTE = 60_000
+const T0 = Date.UTC(2026, 11, 10, 20, 0)
+const SURFACES = ['terminal', 'desktop', 'vscode', 'mobile'] as const
+
+const PANE = {
+  plugin: 'presence',
+  component: 'Pane',
+  requestId: 'presence',
+  props: {
+    title: 'Presence',
+    isFocused: false,
+    bodyColumns: 44,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 30 },
+    view: {},
+  },
+} as const
+
+type World = {
+  submitted: string[]
+  contexts: string[][]
+  statuses: (string | undefined)[]
+  opened: string[]
+  files: Map<string, { text: string; version: number }>
+}
+
+const BOARD = 'C:\\Users\\tester\\.claude\\presence\\shared.json'
+
+/** Nothing sits beneath the plugin in a test: these hooks stand for the engine. */
+const engine = (on: On, surface: 'desktop' | 'terminal' = 'desktop') => {
+  const world: World = { submitted: [], contexts: [], statuses: [], opened: [], files: new Map() }
+  const clock = mock.clock(on, { now: T0 })
+  mock.env(on, { USERPROFILE: 'C:/Users/tester' })
+  let versions = 0
+  on('fs.stat', (_, e) => {
+    const file = world.files.get(e.path)
+    if (file === undefined) {
+      throw new Error(`ENOENT: ${e.path}`)
+    }
+
+    return { value: { kind: 'file', size: file.text.length, mtimeMs: 0, isLink: false, version: file.version } }
+  })
+  on('fs.read', (_, e) => {
+    const file = world.files.get(e.path)
+    if (file === undefined) {
+      throw new Error(`ENOENT: ${e.path}`)
+    }
+
+    return { value: file.text }
+  })
+  on('fs.write', (_, e) => {
+    const current = world.files.get(e.path)?.version ?? 0
+    if (e.ifVersion !== undefined && e.ifVersion !== current) {
+      return { value: { isSet: false, version: current } }
+    }
+    versions += 1
+    world.files.set(e.path, { text: e.text, version: versions })
+
+    return { value: e.ifVersion === undefined ? undefined : { isSet: true, version: versions } }
+  })
+  const session = mock.session(on)
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: 'C:\\work\\demo' }))
+  on('session.id', () => ({ value: 'session-1' }))
+  on('session.surfaces', () => ({ value: [surface] }))
+  on('session.info', () => ({ value: { transcriptPath: '' } }))
+  on('command.register', (_, e) => ({ value: { command: e.name } as never }))
+  on('ui.open', (_, e) => {
+    world.opened.push(e.id)
+
+    return { value: { isPlaced: true } }
+  })
+  on('ui.panes', () => ({ value: [] }))
+  on('ui.status', (_, e) => {
+    world.statuses.push(e.text)
+
+    return { value: undefined }
+  })
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.notify', () => ({ value: { isSent: true, channel: 'terminal_bell' } }))
+  // The permission dialog's own answer when no hook decides: none.
+  on('classic.PermissionRequest', () => ({}))
+  on('session.state', (_, e) => ({ status: e.status }))
+  on('prompt.submit', (_, e) => {
+    world.submitted.push(e.text)
+    world.contexts.push([...(e.context ?? [])])
+
+    return { text: e.text, context: e.context }
+  })
+
+  return { clock, session, world }
+}
+
+const start = ($: Parameters<Parameters<typeof test>[1]>[0], surface: 'desktop' | 'terminal' = 'desktop') =>
+  $.session.start({ cwd: 'C:\\work\\demo', surface, isInteractive: true })
+
+test('durations read as minutes, or no timer', () => {
+  expect(parseDuration('30m')).toBe(30)
+  expect(parseDuration('45')).toBe(45)
+  expect(parseDuration('1h')).toBe(60)
+  expect(parseDuration('1h30m')).toBe(90)
+  expect(parseDuration('1.5 hours')).toBe(90)
+  expect(parseDuration('90 min')).toBe(90)
+  expect(parseDuration('')).toBe(null)
+  expect(parseDuration('no timer')).toBe(null)
+  expect(parseDuration("until I'm back")).toBe(null)
+  expect(parseDuration('soon')).toBe(undefined)
+  expect(parseDuration('0')).toBe(undefined)
+})
+
+test('away holds a permission prompt; /back hands it back to Claude', async ($, on) => {
+  const { clock, world } = engine(on)
+  await start($)
+
+  const away = await $.command.run({ command: 'away', args: '30m' })
+  expect(away.text).toContain('marked away until about')
+
+  const asked = await $.classic.PermissionRequest({
+    tool_name: 'Bash',
+    tool_input: { command: 'npm install -g typescript' },
+  })
+  expect(asked.decision).toMatchObject({ behavior: 'deny' })
+  expect(JSON.stringify(asked.decision)).toContain('away from their device')
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /held/ }))?.text).toContain('1 held')
+  await ui.press({ key: 'header' })
+  expect((await ui.find({ type: 'Text', text: /^Held for you/ }))?.text).toBe('Held for you (1)')
+  expect(await ui.find({ type: 'Text', text: /npm install -g typescript/ })).toBeDefined()
+  await ui.unmount()
+
+  const back = await $.command.run({ command: 'back', args: '' })
+  expect(back.text).toContain('will ask for them now')
+  await clock.advance(1_000)
+  expect(world.submitted).toHaveLength(1)
+  expect(world.submitted[0]).toContain("I'm back at my device")
+
+  const after = await $.classic.PermissionRequest({
+    tool_name: 'Bash',
+    tool_input: { command: 'npm install -g typescript' },
+  })
+  expect(after.decision).toBeUndefined()
+})
+
+test('a held question tells Claude to go on without waiting', async ($, on) => {
+  engine(on)
+  await start($)
+  await $.command.run({ command: 'away', args: '' })
+
+  const status = await $.command.run({ command: 'presence', args: 'status' })
+  expect(status.text).toContain('with no timer')
+
+  const asked = await $.classic.PermissionRequest({ tool_name: 'ExitPlanMode', tool_input: {} })
+  expect(JSON.stringify(asked.decision)).toContain('plan was not shown')
+})
+
+test('the timer running out marks the person back', async ($, on) => {
+  const { clock } = engine(on)
+  await start($)
+  await $.command.run({ command: 'away', args: '1m' })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /left/ }))?.text).toContain('Away')
+  await clock.advance(MINUTE + 2_000)
+  expect(await ui.find({ type: 'Text', text: /At this device/ })).toBeDefined()
+  await ui.unmount()
+
+  const asked = await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'ls' } })
+  expect(asked.decision).toBeUndefined()
+})
+
+test('the panel steps away from its own buttons', async ($, on) => {
+  engine(on)
+  await start($)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'header' })
+  await ui.press({ key: 'away-15' })
+  expect((await ui.find({ type: 'Text', text: /left/ }))?.text).toContain('15:00 left')
+  await ui.press({ key: 'extend' })
+  expect((await ui.find({ type: 'Text', text: /left/ }))?.text).toContain('30:00 left')
+  await ui.press({ key: 'back' })
+  expect(await ui.find({ type: 'Text', text: /At this device/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('the panel draws on every surface, here and away, docked and as a widget', async ($, on) => {
+  engine(on)
+  await start($)
+
+  for (const status of ['here', 'away'] as const) {
+    if (status === 'away') {
+      await $.command.run({ command: 'away', args: '45m' })
+      await $.classic.PermissionRequest({ tool_name: 'Edit', tool_input: { file_path: 'C:\\work\\demo\\app.ts' } })
+    }
+    for (const surface of SURFACES) {
+      const ui = await $.ui.mount({ ...PANE, surface })
+      expect(await ui.drawn()).toBeDefined()
+      await ui.press({ key: 'header' })
+      expect(await ui.drawn()).toBeDefined()
+      await ui.press({ key: 'header' })
+      await ui.unmount()
+    }
+    const widget = await $.ui.mount({
+      ...PANE,
+      surface: 'desktop',
+      props: { ...PANE.props, placement: 'widget', anchoredEdges: ['bottom', 'right'] },
+    })
+    const glance = await widget.find({ type: 'Text', text: status === 'here' ? /At this device/ : /Away/ })
+    expect(glance).toBeDefined()
+    await widget.unmount()
+  }
+})
+
+test('a terminal session gets commands and a status line, not a panel', async ($, on) => {
+  const { world } = engine(on, 'terminal')
+  await start($, 'terminal')
+  expect(world.opened).toEqual([])
+
+  await $.command.run({ command: 'presence', args: 'away 20m' })
+  expect(world.statuses.at(-1)).toContain('Away')
+  await $.command.run({ command: 'presence', args: 'back' })
+  expect(world.statuses.at(-1)).toBeUndefined()
+})
+
+test('an idle chat learns of the away with its next prompt, once', async ($, on) => {
+  const { world } = engine(on)
+  await start($)
+  await $.command.run({ command: 'away', args: '30m' })
+
+  await $.prompt.submit({ text: 'Refactor the parser.' })
+  expect(world.contexts.at(-1)?.join('\n')).toContain('stepped away from their device')
+  await $.prompt.submit({ text: 'And add tests.' })
+  expect(world.contexts.at(-1)).toEqual([])
+
+  await $.command.run({ command: 'back', args: '' })
+  await $.prompt.submit({ text: 'Thanks.' })
+  expect(world.contexts.at(-1)?.join('\n')).toContain('back at their device')
+})
+
+test('a running chat hears of the away at its next request', async ($, on) => {
+  const { session } = engine(on)
+  await start($)
+  await $.session.state({ status: 'busy' })
+  await $.command.run({ command: 'away', args: '20m' })
+
+  const notes = session.appended().map(row => JSON.stringify(row.message.content))
+  expect(notes.some(note => note.includes('stepped away from their device'))).toBe(true)
+})
+
+const BAND = {
+  plugin: 'presence',
+  component: 'AbovePrompt',
+  requestId: 'band',
+  props: {
+    hasSurvey: false,
+    isCollapsed: false,
+    isWorking: false,
+    maxRows: 8,
+    bodyColumns: 80,
+    scroll: { offset: 0, bodyRows: 8 },
+    view: {},
+  },
+} as const
+
+test('/presence debug says where the interface stands', async ($, on) => {
+  engine(on)
+  await start($)
+  const before = await $.command.run({ command: 'presence', args: 'debug' })
+  expect(before.text).toContain('terminal session: no')
+  expect(before.text).toContain('label above the message box: not drawn')
+
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await band.unmount()
+  const after = await $.command.run({ command: 'presence', args: 'debug' })
+  expect(after.text).toContain('label above the message box: drawn')
+})
+
+test('the label shows on desktop, a phone and VS Code, and not in the terminal', async ($, on) => {
+  engine(on)
+  await start($)
+  for (const surface of ['desktop', 'mobile', 'vscode'] as const) {
+    const band = await $.ui.mount({ ...BAND, surface })
+    expect((await band.find({ type: 'Text', text: /Presence:/ }))?.text).toContain('At this device')
+    await band.unmount()
+  }
+  const terminal = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await terminal.find({ type: 'Text', text: /Presence:/ })).toBeUndefined()
+  await terminal.unmount()
+
+  // From a phone: open the dropdown, step away, come back.
+  const phone = await $.ui.mount({ ...BAND, surface: 'mobile' })
+  await phone.press({ key: 'band-header' })
+  await phone.press({ key: 'band-away-30' })
+  expect((await phone.find({ type: 'Text', text: /Presence:/ }))?.text).toContain('Away')
+  expect((await phone.find({ type: 'Text', text: /Presence:/ }))?.text).toContain('30 min left')
+  await phone.press({ key: 'band-back' })
+  expect((await phone.find({ type: 'Text', text: /Presence:/ }))?.text).toContain('At this device')
+  await phone.unmount()
+})
+
+test('the side panel stands in only where no app draws the label', async ($, on) => {
+  const { clock, world } = engine(on)
+  await start($)
+  await clock.advance(9_000)
+  expect(world.opened).toEqual(['presence'])
+})
+
+test('a change another chat writes to the shared file reaches this chat', async ($, on) => {
+  const { clock, world } = engine(on)
+  await start($)
+  await $.command.run({ command: 'away', args: '30m' })
+  expect(world.files.get(BOARD)?.text).toContain('"away"')
+
+  // Another chat, running another install of the plugin, marks the person back.
+  const board = JSON.parse(world.files.get(BOARD)?.text ?? '{}') as { presence: { rev: number } }
+  const back = { ...board, presence: { status: 'here', since: T0, until: null, rev: board.presence.rev + 1, by: 'panel' } }
+  world.files.set(BOARD, { text: JSON.stringify(back), version: 999 })
+  await clock.advance(1_000)
+
+  const status = await $.command.run({ command: 'presence', args: 'status' })
+  expect(status.text).toContain('marked at this device')
+})
+
+test('a half-written shared file does not reset the status', async ($, on) => {
+  const { clock, world } = engine(on)
+  await start($)
+  await $.command.run({ command: 'away', args: '30m' })
+  world.files.set(BOARD, { text: '{"presence": {"sta', version: 1000 })
+  await clock.advance(3_000)
+
+  const status = await $.command.run({ command: 'presence', args: 'status' })
+  expect(status.text).toContain('marked away')
+})
+
+test('no side panel where the label is drawn', async ($, on) => {
+  const { clock, world } = engine(on)
+  await start($)
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await clock.advance(9_000)
+  expect(world.opened).toEqual([])
+  await band.unmount()
+})
