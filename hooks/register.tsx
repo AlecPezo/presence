@@ -779,11 +779,11 @@ const responsesTab = async ($: Dollar, e: ResolveInput<'Pane'>) => {
 }
 
 /**
- * The terminal's label: one line, and only while it matters (away, or requests
- * waiting), so a terminal at work keeps its band to itself. Plain characters
- * any terminal font has, and a countdown the terminal ticks itself, every
- * second, with no call back to the plugin. The buttons take a key once the
- * band has the focus (ctrl+x tab, or a click): b, e, c, x.
+ * The terminal's label: one line, always there (the terminal line setting
+ * hides it). Plain characters any terminal font has, and a countdown the
+ * terminal ticks itself, every second, with no call back to the plugin. The
+ * buttons take a key once the band has the focus (ctrl+x tab, or a click):
+ * a, b, e, c, x.
  */
 const terminalLabel = async ($: Dollar, e: ResolveInput<'AbovePrompt'>) => {
   if (!settings.terminalLine) {
@@ -792,9 +792,7 @@ const terminalLabel = async ($: Dollar, e: ResolveInput<'AbovePrompt'>) => {
   const p = await read($, presenceAtom)
   const held = await read($, heldAtom)
   const isAway = p.status === 'away'
-  if (!isAway && held.length === 0) {
-    return undefined
-  }
+  const isQuiet = !isAway && held.length === 0
   noteLabel('terminal')
   const elements = $.ui.resolve(e)
   const { Box, Button, Text } = elements
@@ -806,7 +804,7 @@ const terminalLabel = async ($: Dollar, e: ResolveInput<'AbovePrompt'>) => {
     <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1}>
       <Box flexDirection="row">
         <Text color={isAway ? 'warning' : 'success'}>{isAway ? '○ ' : '● '}</Text>
-        <Text weight="semibold">{isAway ? 'Presence: Away' : 'Presence: Back'}</Text>
+        <Text weight="semibold">{isAway ? 'Presence: Away' : isQuiet ? 'Presence: At this device' : 'Presence: Back'}</Text>
         {isAway &&
           p.until !== null &&
           (Client !== undefined ? (
@@ -840,12 +838,19 @@ const terminalLabel = async ($: Dollar, e: ResolveInput<'AbovePrompt'>) => {
           onPress={() => extendAway($, EXTEND_MINUTES)}
         />
       )}
-      {!isAway && !isBusy && (
+      {isQuiet && (
+        <Button key="band-step-away" hotkey="a" label="Step away" onPress={() => setAway($, null, 'panel')} />
+      )}
+      {!isAway && !isQuiet && !isBusy && (
         <Button key="band-continue" hotkey="c" variant="primary" label="Continue" onPress={() => resumeIfIdle($)} />
       )}
-      {!isAway && <Button key="band-clear" hotkey="x" label="Clear" onPress={() => clearHeld($)} />}
+      {!isAway && !isQuiet && <Button key="band-clear" hotkey="x" label="Clear" onPress={() => clearHeld($)} />}
       <Text dimColor wrap="truncate-end">
-        {isAway ? '/back or ctrl+x a when you return' : '/presence status lists them'}
+        {isAway
+          ? '/back or ctrl+x a when you return'
+          : isQuiet
+            ? 'ctrl+x a or /away 30m to step away'
+            : '/presence status lists them'}
       </Text>
     </Box>
   )

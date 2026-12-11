@@ -265,9 +265,11 @@ test('in a terminal: commands, a one-line label while away, and the panel on req
   await start($, 'terminal')
   expect(world.opened).toEqual([])
 
-  // Here with nothing waiting, the terminal keeps its band to itself.
+  // Here, one quiet line: the status and a way to step away.
   const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
   expect(await band.find({ key: 'band-back' })).toBeUndefined()
+  expect(await band.find({ type: 'Text', text: /^Presence: At this device$/ })).toBeDefined()
+  expect((await band.find({ key: 'band-step-away' }))?.props.hotkey).toBe('a')
 
   await $.command.run({ command: 'presence', args: 'away 20m' })
   expect(await band.find({ type: 'Text', text: /^Presence: Away$/ })).toBeDefined()
@@ -376,7 +378,7 @@ test('/presence debug says where the interface stands', async ($, on) => {
 const titleOf = async (band: { find: (query: { key: string }) => Promise<{ props: Record<string, unknown> } | undefined> }) =>
   String((await band.find({ key: 'band-header' }))?.props.label ?? '')
 
-test('the label shows on desktop, a phone and VS Code, and stays out of a terminal while here', async ($, on) => {
+test('the label shows on desktop, a phone and VS Code, and keeps a one-line label in a terminal', async ($, on) => {
   engine(on)
   await start($)
   for (const surface of ['desktop', 'mobile', 'vscode'] as const) {
