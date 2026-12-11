@@ -48,6 +48,8 @@ const NARROW_COLUMNS = 64
 /** The width of the captions that start the label's option rows, so the buttons line up. */
 const CAPTION_COLUMNS = 12
 const MAX_HELD = 30
+/** How long past the return time, with no /back, before a chat stops and waits idle. */
+const IDLE_AFTER_MS = 10 * MINUTE
 const STALE_HELD_MS = 12 * 60 * MINUTE
 /** The tool the model calls to leave the person an item while they're away. */
 const QUEUE_TOOL = 'queue_for_user'
@@ -361,7 +363,8 @@ const setAway = ($: Dollar, minutes: number | null, by: string): Promise<Presenc
   changeShared($, (p, now) => ({
     status: 'away',
     since: p.status === 'away' ? p.since : now,
-    until: minutes === null ? null : now + minutes * MINUTE,
+    // No time given: the longest away, 48 hours.
+    until: now + (minutes ?? MAX_AWAY_MINUTES) * MINUTE,
     by,
   }))
 
@@ -579,8 +582,11 @@ const releaseWaiting = async ($: Dollar, p: Presence): Promise<void> => {
  * tool stays open, so what is left still reaches them.
  */
 const overBudget = async ($: Dollar, tool: string): Promise<string | undefined> => {
-  const limit = settings.awayActionLimit
   const p = seen
+  if (p?.status === 'away' && p.until !== null && (await $.clock.now()) >= p.until + IDLE_AFTER_MS && tool !== `mcp__presence__${QUEUE_TOOL}`) {
+    return '[Presence] The user is past their return time and has not said they are back. Stop here: run nothing else, and end your turn with a short summary. The chat waits idle until they run /back.'
+  }
+  const limit = settings.awayActionLimit
   if (limit <= 0 || p === undefined || p.status !== 'away' || tool === `mcp__presence__${QUEUE_TOOL}`) {
     return undefined
   }
@@ -961,6 +967,22 @@ const tellTimeUp = async ($: Dollar, p: Presence, now: number): Promise<void> =>
   await notify($, `Your away time has passed. You're still marked away; run /back when you return.`, 'time-up')
 }
 
+/** The away this chat last went idle for. */
+let idleFor = -1
+
+/** Ten minutes past the return time with no /back: the running turn ends and the chat waits idle. */
+const idleIfOverdue = async ($: Dollar, p: Presence, now: number): Promise<void> => {
+  if (p.status !== 'away' || p.until === null || now < p.until + IDLE_AFTER_MS || idleFor === p.since) {
+    return
+  }
+  idleFor = p.since
+  const running = turnId
+  if (running !== undefined) {
+    await $.turn.abort({ turnId: running }).catch(() => undefined)
+  }
+  await notify($, `Claude in ${project} has stopped: you're past your return time. It waits idle until /back.`, 'idle')
+}
+
 /** Redraws the countdown when the minutes it shows change: once a minute while away with a timer. */
 const showMinute = async ($: Dollar, p: Presence, now: number): Promise<void> => {
   const minute = p.status === 'away' && p.until !== null ? Math.ceil((p.until - now) / MINUTE) : -1
@@ -1024,6 +1046,7 @@ const poll = async ($: Dollar): Promise<void> => {
       await adopt($, p, now)
       await showMinute($, p, now)
       await tellTimeUp($, p, now)
+      await idleIfOverdue($, p, now)
       await refreshElsewhere($, got.board, now)
       await applyHours($, got.board, now)
     }
@@ -1327,15 +1350,15 @@ const PICKED = new Map<string, string>([
   ['Away 30 min', '30'],
   ['Away 1 hour', '60'],
   ['Away 30 min from now', '30'],
-  ['Away, no timer', ''],
+  ['Away 48 hours', ''],
 ])
 
 /** `/presence`: the engine's own question card, on whichever surface asked. */
 const pickCommand = async ($: Dollar, p: Presence, now: number): Promise<CommandAnswer> => {
   const isHere = p.status === 'here'
   const options = isHere
-    ? ['Away 15 min', 'Away 30 min', 'Away 1 hour', 'Away, no timer']
-    : ["I'm back", `+${EXTEND_MINUTES} min`, 'Away 30 min from now', 'Away, no timer']
+    ? ['Away 15 min', 'Away 30 min', 'Away 1 hour', 'Away 48 hours']
+    : ["I'm back", `+${EXTEND_MINUTES} min`, 'Away 30 min from now', 'Away 48 hours']
   const question = isHere
     ? 'You are at this device. Step away? (Or type a time, like 45m.)'
     : `${statusSentence(p, now)} What now?`
@@ -1848,7 +1871,7 @@ export const register: Register = (on, options) => {
                   onPress={() => setAway($, minutes, 'panel')}
                 />
               ))}
-              <Button key="band-away-open" label="No timer" onPress={() => setAway($, null, 'panel')} />
+              <Button key="band-away-open" label="48 hr" onPress={() => setAway($, null, 'panel')} />
             </Box>
           </Box>
         )}
@@ -2061,7 +2084,7 @@ export const register: Register = (on, options) => {
               onPress={() => setAway($, minutes, 'panel')}
             />
           ))}
-          <Button key="away-open" {...keyed('n')} label="No timer" onPress={() => setAway($, null, 'panel')} />
+          <Button key="away-open" {...keyed('n')} label="48 hr" onPress={() => setAway($, null, 'panel')} />
         </Box>
       </Box>
     )
@@ -2110,7 +2133,7 @@ export const register: Register = (on, options) => {
         )}
         <Text dimColor>
           {isTerminal
-            ? 'Keys: 1-4 step away, n no timer, b back, e +15 min, c continue, x clear. Escape closes.'
+            ? 'Keys: 1-4 step away, n 48 hr, b back, e +15 min, c continue, x clear. Escape closes.'
             : 'Applies to every running chat on this machine. Also: /afk 2h 30m, /back, /presence.'}
         </Text>
       </Box>

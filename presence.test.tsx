@@ -195,7 +195,7 @@ test('a held question tells Claude to go on without waiting', async ($, on) => {
   await $.command.run({ command: 'afk', args: '' })
 
   const status = await $.command.run({ command: 'presence', args: 'status' })
-  expect(status.text).toContain('with no timer')
+  expect(status.text).toContain('marked away until about')
 
   const asked = await $.classic.PermissionRequest({ tool_name: 'ExitPlanMode', tool_input: {} })
   expect(JSON.stringify(asked.decision)).toContain('plan was not shown')
@@ -834,4 +834,21 @@ test('/afk switches between away and back, and /presence shortcut binds it to ct
   const file = world.files.get('C:\\Users\\tester\\.claude\\keybindings.json')?.text ?? ''
   expect(JSON.parse(file).bindings).toEqual([{ context: 'Chat', bindings: { 'ctrl+x a': 'command:afk' } }])
   expect((await $.command.run({ command: 'presence', args: 'shortcut' })).text).toContain('ctrl+x a now runs /afk')
+})
+
+test('/afk alone is 48 hours; ten minutes past the return time with no /back, chats stop and idle', async ($, on) => {
+  const { clock, world } = engine(on)
+  await start($)
+  await $.command.run({ command: 'afk', args: '' })
+  expect((await $.command.run({ command: 'presence', args: 'status' })).text).toContain('48 hr left')
+
+  await $.command.run({ command: 'afk', args: '1m' })
+  await $.turn.start({ turnId: 'turn-9', text: 'Keep going.' } as never)
+  await clock.advance(5 * MINUTE)
+  expect((await $.tool.check({ tool: 'Read', input: { file_path: 'a.ts' } } as never)).decision).toBe('allow')
+  await clock.advance(6 * MINUTE + 3_000)
+  expect(world.aborted).toContain('turn-9')
+  expect(world.notes.some(note => note.includes('waits idle until /back'))).toBe(true)
+  const stopped = await $.tool.check({ tool: 'Read', input: { file_path: 'b.ts' } } as never)
+  expect(JSON.stringify(stopped)).toContain('waits idle until they run /back')
 })
