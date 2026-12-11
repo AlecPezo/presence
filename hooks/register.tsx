@@ -999,18 +999,17 @@ const pickCommand = async ($: Dollar, p: Presence, now: number): Promise<Command
 // ---- the hooks --------------------------------------------------------------------
 
 export const register: Register = on => {
-  // The chat's start waits on this hook, so it does only the cheap part: the
-  // commands and the queue tool (about a second of the engine's own work) are
-  // registered behind it. Nothing opens the side panel: that is the person's ask.
+  // The chat's first prompt waits on this hook, so it does only the cheap part.
+  // The commands and the queue tool (half a second of the engine's own work,
+  // mostly connecting the tool) are registered by a timer just after it.
+  // Nothing opens the side panel: that is the person's ask.
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     isTerminalSession = e.surface === 'terminal'
     trace(`start: surface=${String(e.surface)}`)
-    void registerCommands($).catch(error => {
-      trace(`commands not registered: ${error instanceof Error ? error.message : String(error)}`)
-    })
-    project = projectName(await $.session.cwd())
-    sessionId = await $.session.id()
+    const [cwd, id] = await Promise.all([$.session.cwd(), $.session.id()])
+    project = projectName(cwd)
+    sessionId = id
     await adopt($, await readShared($))
     // A reload of the plugin keeps an open pane up: find it again.
     isPaneOpen = (await $.ui.panes()).some(pane => pane.id === PANE)
@@ -1018,6 +1017,11 @@ export const register: Register = on => {
       await setPanelOpen($, await isPaneShown($))
     }
     startPolling($)
+    $.clock.after(1, () => {
+      void registerCommands($).catch(error => {
+        trace(`commands not registered: ${error instanceof Error ? error.message : String(error)}`)
+      })
+    })
 
     return started
   })
