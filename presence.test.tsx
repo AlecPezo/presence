@@ -27,6 +27,7 @@ type World = {
   statuses: (string | undefined)[]
   opened: string[]
   isOpen: boolean
+  isShown: boolean
   files: Map<string, { text: string; version: number }>
 }
 
@@ -36,7 +37,7 @@ const BOARD = 'C:\\Users\\tester\\.claude\\presence\\shared.json'
 type Surface = (typeof SURFACES)[number]
 
 const engine = (on: On, surface: Surface = 'desktop') => {
-  const world: World = { submitted: [], contexts: [], statuses: [], opened: [], isOpen: false, files: new Map() }
+  const world: World = { submitted: [], contexts: [], statuses: [], opened: [], isOpen: false, isShown: true, files: new Map() }
   const clock = mock.clock(on, { now: T0 })
   mock.env(on, { USERPROFILE: 'C:/Users/tester' })
   let versions = 0
@@ -78,6 +79,7 @@ const engine = (on: On, surface: Surface = 'desktop') => {
   on('ui.open', (_, e) => {
     world.opened.push(e.id)
     world.isOpen = true
+    world.isShown = true
 
     return { value: { isPlaced: true } }
   })
@@ -87,7 +89,7 @@ const engine = (on: On, surface: Surface = 'desktop') => {
     return { value: undefined }
   })
   on('ui.panes', () => ({
-    value: world.isOpen ? [{ id: 'presence', title: 'Presence', isShown: true, isFocused: false, isPlaced: true }] : [],
+    value: world.isOpen ? [{ id: 'presence', title: 'Presence', isShown: world.isShown, isFocused: false, isPlaced: true }] : [],
   }))
   on('ui.status', (_, e) => {
     world.statuses.push(e.text)
@@ -354,6 +356,42 @@ test('the desktop app opens the panel by itself, and the label opens it in one c
   await band.press({ key: 'band-panel' })
   expect(world.opened).toEqual(['presence', 'presence'])
   expect((await band.find({ key: 'band-panel' }))?.props.label).toBe('Close panel')
+  await band.unmount()
+})
+
+test('the panel button follows the Presence pane alone: hidden counts as closed', async ($, on) => {
+  const { world, clock } = engine(on)
+  await start($)
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await band.find({ key: 'band-panel' }))?.props.label).toBe('Close panel')
+
+  // Another pane comes to the front, or the side panel is put away: Presence is not on screen.
+  world.isShown = false
+  await clock.advance(1_000)
+  expect((await band.find({ key: 'band-panel' }))?.props.label).toBe('Open panel')
+
+  // The button then brings Presence back rather than closing it.
+  await band.press({ key: 'band-panel' })
+  expect(world.isOpen).toBe(true)
+  expect(world.isShown).toBe(true)
+  expect((await band.find({ key: 'band-panel' }))?.props.label).toBe('Close panel')
+
+  // Closing removes the Presence pane itself.
+  await band.press({ key: 'band-panel' })
+  expect(world.isOpen).toBe(false)
+  expect((await band.find({ key: 'band-panel' }))?.props.label).toBe('Open panel')
+  await band.unmount()
+})
+
+test('the label options sit unframed in one column', async ($, on) => {
+  engine(on)
+  await start($)
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await band.press({ key: 'band-header' })
+  await band.press({ key: 'band-responses' })
+  const boxes = await band.findAll({ type: 'Box' })
+  expect(boxes.some(box => box.props.borderStyle !== undefined)).toBe(false)
+  expect(await band.find({ key: 'band-settings' })).toBeDefined()
   await band.unmount()
 })
 

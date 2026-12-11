@@ -579,14 +579,34 @@ const responsesTab = async ($: Dollar, e: ResolveInput<'Pane'>) => {
   )
 }
 
+/** True while the Presence pane is drawn and is the one the side panel shows. */
+const isPaneShown = async ($: Dollar): Promise<boolean> => {
+  const pane = (await $.ui.panes()).find(one => one.id === PANE)
+
+  return pane?.isPlaced === true && pane.isShown
+}
+
 /**
- * The label's panel button: closes a panel that is open and on screen, the
- * person's own close (it stays closed in this chat until they open it again);
- * otherwise opens it, or brings it to the front.
+ * Keeps the label's Open panel / Close panel word in step with the Presence
+ * pane itself: hidden behind another tab or with the side panel put away, it
+ * counts as closed. Other panes in the side panel never count.
+ */
+const syncPanelOpen = async ($: Dollar): Promise<void> => {
+  const isShown = await isPaneShown($)
+  if ((await read($, panelOpenAtom)) !== isShown) {
+    await update($, panelOpenAtom, () => isShown)
+  }
+}
+
+/**
+ * The label's panel button. It acts on the Presence pane only, never on the
+ * app's other panes: when Presence is on screen it closes that pane, so it
+ * leaves the side panel with it (the person's own close: it stays closed in
+ * this chat until they open it again); otherwise it opens Presence, or brings
+ * it to the front.
  */
 const togglePanel = async ($: Dollar): Promise<void> => {
-  const pane = (await $.ui.panes()).find(one => one.id === PANE)
-  if (pane?.isPlaced === true && pane.isShown) {
+  if (await isPaneShown($)) {
     const now = Date.now()
     await update($, closedAtom, () => now)
     await update($, panelOpenAtom, () => false)
@@ -673,6 +693,9 @@ const tick = async ($: Dollar): Promise<void> => {
         trace('no app drew the label: opening the side panel instead')
         await openPane($, 'auto')
       }
+    }
+    if (!isTerminalSession) {
+      await syncPanelOpen($)
     }
     await resumeIfWanted($)
     if (ticks % ELSEWHERE_TICKS === 0) {
@@ -1280,7 +1303,8 @@ export const register: Register = on => {
     const responseArrow = open === 'responses' ? '▾' : '▸'
     const responseName = isNarrow ? 'Response' : 'Away response'
     const profileNames = [DEFAULT_PROFILE, ...Object.keys(profiles).filter(name => name !== DEFAULT_PROFILE)]
-    // Every options row starts with a caption of one width, so the buttons line up.
+    // Every options row starts with a caption of one width, so the options start
+    // in one column. The rows sit under the titles' words, past the dot, unframed.
     const caption = (text: string) => (
       <Box width={CAPTION_COLUMNS} flexShrink={0}>
         <Text dimColor>{text}</Text>
@@ -1342,14 +1366,16 @@ export const register: Register = on => {
     )
 
     const presenceSection = (
-      <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1}>
+      <Box flexDirection="column" rowGap={1} paddingLeft={2} marginTop={1}>
         {isAway ? (
           <Box flexDirection="row" alignItems="center" columnGap={1}>
             {caption(p.until === null ? 'Away since' : 'Back by')}
-            <Text>{formatClock(p.until ?? p.since)}</Text>
-            {p.until !== null && (
-              <Button key="band-extend" label={`+${EXTEND_MINUTES} min`} onPress={() => extendAway($, EXTEND_MINUTES)} />
-            )}
+            <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} flexShrink={1}>
+              <Text weight="semibold">{formatClock(p.until ?? p.since)}</Text>
+              {p.until !== null && (
+                <Button key="band-extend" label={`+${EXTEND_MINUTES} min`} onPress={() => extendAway($, EXTEND_MINUTES)} />
+              )}
+            </Box>
           </Box>
         ) : (
           <Box flexDirection="row" alignItems="center" columnGap={1}>
@@ -1384,7 +1410,7 @@ export const register: Register = on => {
     )
 
     const responsesSection = (
-      <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1}>
+      <Box flexDirection="column" rowGap={1} paddingLeft={2} marginTop={1}>
         <Box flexDirection="row" alignItems="center" columnGap={1}>
           {caption('Profile')}
           <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} flexShrink={1}>
@@ -1399,14 +1425,17 @@ export const register: Register = on => {
                 onPress={() => chooseProfile($, name)}
               />
             ))}
-            <Button
-              key="band-settings"
-              plain
-              dimColor
-              label={isNarrow ? 'Edit…' : 'Edit responses…'}
-              onPress={() => openSettings($)}
-            />
           </Box>
+        </Box>
+        <Box flexDirection="row" alignItems="center" columnGap={1}>
+          {caption('Settings')}
+          <Button
+            key="band-settings"
+            plain
+            dimColor
+            label={isNarrow ? 'Edit…' : 'Edit away responses…'}
+            onPress={() => openSettings($)}
+          />
         </Box>
       </Box>
     )
