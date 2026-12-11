@@ -1,6 +1,6 @@
-﻿{
+{
   "name": "presence-plugin",
-  "description": "Presence for Claude Code: tell Claude whether you're at your device.",
-  "owner": { "name": "Presence author" },
+  "description": "Presence for Claude Code: tell Claude when you're away. Permission prompts and questions are held, Claude keeps working by your away response, and every chat shares one status.",
+  "owner": { "name": "Alder Finch" },
   "plugins": [{ "name": "presence", "source": "./" }]
 }
