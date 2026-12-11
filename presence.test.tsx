@@ -806,3 +806,16 @@ test(
     expect(world.notes).toEqual([])
   },
 )
+
+test('/afk switches between away and back, and /presence shortcut binds it to ctrl+x a', async ($, on) => {
+  const { world } = engine(on, 'terminal')
+  await start($, 'terminal')
+  expect((await $.command.run({ command: 'afk', args: '' })).text).toContain('marked away')
+  expect((await $.command.run({ command: 'afk', args: '' })).text).toContain('Welcome back')
+
+  const bound = await $.command.run({ command: 'presence', args: 'shortcut' })
+  expect(bound.text).toContain('ctrl+x a now switches you')
+  const file = world.files.get('C:\\Users\\tester\\.claude\\keybindings.json')?.text ?? ''
+  expect(JSON.parse(file).bindings).toEqual([{ context: 'Chat', bindings: { 'ctrl+x a': 'command:afk' } }])
+  expect((await $.command.run({ command: 'presence', args: 'shortcut' })).text).toContain('already switches')
+})

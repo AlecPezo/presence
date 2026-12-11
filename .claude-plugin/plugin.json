@@ -1,7 +1,7 @@
 {
   "name": "presence",
-  "version": "0.7.1",
-  "description": "Tell Claude whether you're at your device. While you're away, permission prompts and questions are held instead of left waiting, and every running chat on this machine follows the same status.",
+  "version": "0.7.2",
+  "description": "Tell Claude when you're away from your device. Permission prompts and questions are held instead of left waiting, Claude keeps working on everything else by an away response you choose, and every running chat on this machine shares one status. Works in the desktop app, the terminal, VS Code and on your phone, with a live countdown, auto-away, working hours, an away budget and one-key /afk.",
   "license": "LicenseRef-Proprietary",
   "types": "./types/index.d.ts",
   "userConfig": {

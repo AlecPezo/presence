@@ -204,6 +204,53 @@ const pathOfBoard = async ($: Dollar): Promise<string> => {
   return boardPath
 }
 
+/** The terminal shortcut: Claude Code's own key binding running /afk, while the message box has the keys. */
+const SHORTCUT = 'ctrl+x a'
+
+/**
+ * `/presence shortcut`: adds `ctrl+x a` → /afk to the person's Claude Code key bindings
+ * (keybindings.json beside the shared file's folder), keeping everything already there.
+ * Claude Code reads the file again on its own; the desktop app does not use it.
+ */
+const addShortcut = async ($: Dollar): Promise<string> => {
+  const path = (await pathOfBoard($)).replace(/presence\/shared\.json$/, 'keybindings.json')
+  let file: { bindings?: unknown; [key: string]: unknown } = {
+    $schema: 'https://www.schemastore.org/claude-code-keybindings.json',
+    $docs: 'https://code.claude.com/docs/en/keybindings',
+    bindings: [],
+  }
+  const exists = await $.fs.stat(path).then(
+    () => true,
+    () => false,
+  )
+  if (exists) {
+    try {
+      const text = await $.fs.read(path)
+      file = JSON.parse(typeof text === 'string' ? text : '') as typeof file
+    } catch {
+      return `Couldn't read ${path} as JSON, so it was left alone. Add this under a "Chat" context yourself: "${SHORTCUT}": "command:afk".`
+    }
+  }
+  const blocks = Array.isArray(file.bindings) ? (file.bindings as { context?: unknown; bindings?: Record<string, unknown> }[]) : []
+  let chat = blocks.find(block => block.context === 'Chat')
+  if (chat === undefined) {
+    chat = { context: 'Chat', bindings: {} }
+    blocks.push(chat)
+  }
+  const current = chat.bindings ?? {}
+  if (current[SHORTCUT] === 'command:afk') {
+    return `${SHORTCUT} already switches you between away and back in Claude Code in a terminal.`
+  }
+  if (current[SHORTCUT] !== undefined) {
+    return `${SHORTCUT} is already bound to ${String(current[SHORTCUT])} in ${path}; it was left alone. Bind /afk to another key there with "command:afk".`
+  }
+  chat.bindings = { ...current, [SHORTCUT]: 'command:afk' }
+  file.bindings = blocks
+  await $.fs.write(path, `${JSON.stringify(file, null, 2)}\n`)
+
+  return `Done: ${SHORTCUT} now switches you between away and back in Claude Code in a terminal (saved in ${path}). The desktop app keeps its own shortcuts.`
+}
+
 type BoardRead = { board: Board; version: number | undefined }
 
 /** The board as this chat last read or wrote it: a stat that finds the same version skips the read. */
@@ -677,17 +724,6 @@ const firstLine = (text: string): string => {
   return line.length > 120 ? `${line.slice(0, 119)}…` : line
 }
 
-/** The terminal shortcut's work: away with no timer, or back (and what waited, asked for). */
-const toggleAway = async ($: Dollar): Promise<void> => {
-  const p = seen ?? (await readShared($))
-  if (p.status === 'away') {
-    await setHere($, 'key')
-    await resumeIfIdle($)
-  } else {
-    await setAway($, null, 'key')
-  }
-}
-
 /**
  * The side panel's Away responses tab: what being away means to Claude, every
  * profile with its full text, and the places to change them, this project's
@@ -847,9 +883,9 @@ const terminalLabel = async ($: Dollar, e: ResolveInput<'AbovePrompt'>) => {
       {!isAway && !isQuiet && <Button key="band-clear" hotkey="x" label="Clear" onPress={() => clearHeld($)} />}
       <Text dimColor wrap="truncate-end">
         {isAway
-          ? '/back or ctrl+x a when you return'
+          ? '/back or /afk when you return'
           : isQuiet
-            ? 'ctrl+x a or /away 30m to step away'
+            ? '/afk or /away 30m to step away'
             : '/presence status lists them'}
       </Text>
     </Box>
@@ -1018,6 +1054,11 @@ const registerCommands = async ($: Dollar): Promise<void> => {
     $.command.register({
       name: 'back',
       description: 'Mark yourself back at this device; Claude asks for anything it held',
+      immediate: true,
+    }),
+    $.command.register({
+      name: 'afk',
+      description: "Switch between away (no timer) and back; bind it to a key with /presence shortcut",
       immediate: true,
     }),
     registerQueueTool($),
@@ -1497,13 +1538,6 @@ export const register: Register = (on, options) => {
     return result
   }).catch(($, e, next) => next(e))
 
-  // The terminal's shortcut: ctrl+x a steps away with no timer, and back again.
-  // It answers at once (a key waits 50 ms at most) and does the work after.
-  on('ui.key', { component: 'Prompt', key: 'ctrl+x a' }, $ => {
-    void toggleAway($).catch(() => undefined)
-
-    return {}
-  })
 
   // A question the model puts to the person. A mod's own ask (this one's
   // picker included) is the person's own act and goes through.
@@ -1567,6 +1601,12 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'back' }, $ => comeBackCommand($))
 
+  // The toggle a key runs: Claude Code's own key bindings run it as a typed command
+  // (`"ctrl+x a": "command:afk"`), since a plugin never hears a key they bind.
+  on('command.run', { command: 'afk' }, async $ =>
+    ((seen ?? (await readShared($))).status === 'away' ? comeBackCommand($) : goAwayCommand($, '')),
+  )
+
   // The model's queue: answered here, ahead of any permission prompt, since it only records a line.
   on('tool.call', { tool: `mcp__presence__${QUEUE_TOOL}` }, async ($, e) => {
     const input = e as unknown as { item?: unknown; needs?: unknown }
@@ -1601,6 +1641,9 @@ export const register: Register = (on, options) => {
       const holding = held.length > 0 ? `\nHeld in this chat:\n${heldLines(held)}` : ''
 
       return answer(`${statusSentence(p, now)}${holding}`)
+    }
+    if (word === 'shortcut') {
+      return answer(await addShortcut($))
     }
     if (word === 'debug') {
       return { text: await debugReport($, p, now) }
