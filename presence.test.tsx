@@ -24,7 +24,8 @@ const PANE = {
 type World = {
   submitted: string[]
   contexts: string[][]
-  statuses: (string | undefined)[]
+  /** How many times the shared file was read whole (a stat alone does not count). */
+  reads: number
   opened: string[]
   isOpen: boolean
   isShown: boolean
@@ -37,7 +38,7 @@ const BOARD = 'C:\\Users\\tester\\.claude\\presence\\shared.json'
 type Surface = (typeof SURFACES)[number]
 
 const engine = (on: On, surface: Surface = 'desktop') => {
-  const world: World = { submitted: [], contexts: [], statuses: [], opened: [], isOpen: false, isShown: true, files: new Map() }
+  const world: World = { submitted: [], contexts: [], reads: 0, opened: [], isOpen: false, isShown: true, files: new Map() }
   const clock = mock.clock(on, { now: T0 })
   mock.env(on, { USERPROFILE: 'C:/Users/tester' })
   let versions = 0
@@ -53,6 +54,9 @@ const engine = (on: On, surface: Surface = 'desktop') => {
     const file = world.files.get(e.path)
     if (file === undefined) {
       throw new Error(`ENOENT: ${e.path}`)
+    }
+    if (e.path === BOARD) {
+      world.reads += 1
     }
 
     return { value: file.text }
@@ -91,11 +95,6 @@ const engine = (on: On, surface: Surface = 'desktop') => {
   on('ui.panes', () => ({
     value: world.isOpen ? [{ id: 'presence', title: 'Presence', isShown: world.isShown, isFocused: false, isPlaced: true }] : [],
   }))
-  on('ui.status', (_, e) => {
-    world.statuses.push(e.text)
-
-    return { value: undefined }
-  })
   on('ui.toast', () => ({ value: undefined }))
   on('ui.notify', () => ({ value: { isSent: true, channel: 'terminal_bell' } }))
   // The permission dialog's own answer when no hook decides: none.
@@ -195,9 +194,9 @@ test('the panel steps away from its own buttons', async ($, on) => {
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /Step away for/ })).toBeDefined()
   await ui.press({ key: 'away-15' })
-  expect((await ui.find({ type: 'Text', text: /left/ }))?.text).toContain('15:00 left')
+  expect((await ui.find({ type: 'Text', text: /left/ }))?.text).toContain('15 min left')
   await ui.press({ key: 'extend' })
-  expect((await ui.find({ type: 'Text', text: /left/ }))?.text).toContain('30:00 left')
+  expect((await ui.find({ type: 'Text', text: /left/ }))?.text).toContain('30 min left')
   await ui.press({ key: 'back' })
   expect(await ui.find({ type: 'Text', text: /At this device/ })).toBeDefined()
   await ui.unmount()
@@ -229,15 +228,57 @@ test('the panel draws on every surface, here and away, docked and as a widget', 
   }
 })
 
-test('a terminal session gets commands and a status line, not a panel', async ($, on) => {
+test('in a terminal: commands, a one-line label while away, and the panel on request', async ($, on) => {
   const { world } = engine(on, 'terminal')
   await start($, 'terminal')
   expect(world.opened).toEqual([])
 
+  // Here with nothing waiting, the terminal keeps its band to itself.
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect(await band.find({ key: 'band-back' })).toBeUndefined()
+
   await $.command.run({ command: 'presence', args: 'away 20m' })
-  expect(world.statuses.at(-1)).toContain('Away')
-  await $.command.run({ command: 'presence', args: 'back' })
-  expect(world.statuses.at(-1)).toBeUndefined()
+  expect(await band.find({ type: 'Text', text: /Presence: Away · 20 min left/ })).toBeDefined()
+  expect((await band.find({ key: 'band-back' }))?.props.hotkey).toBe('b')
+  expect((await band.find({ key: 'band-extend' }))?.props.hotkey).toBe('e')
+  await band.press({ key: 'band-back' })
+  expect(await band.find({ key: 'band-back' })).toBeUndefined()
+  await band.unmount()
+
+  // The full panel opens on request, with a key for each button.
+  const opened = await $.command.run({ command: 'presence', args: 'open' })
+  expect(opened.text).toContain('Escape closes it')
+  expect(world.opened).toEqual(['presence'])
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await pane.find({ key: 'away-15' }))?.props.hotkey).toBe('1')
+  expect((await pane.find({ key: 'away-open' }))?.props.hotkey).toBe('n')
+  expect(await pane.find({ type: 'Text', text: /^Keys: / })).toBeDefined()
+  await pane.unmount()
+
+  // The desktop's panel has no keys: a click there never steps anyone away.
+  const desktop = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await desktop.find({ key: 'away-15' }))?.props.hotkey).toBeUndefined()
+  await desktop.unmount()
+})
+
+test('the shared file is read whole only when another chat changed it', async ($, on) => {
+  const { clock, world } = engine(on)
+  await start($)
+  await $.command.run({ command: 'away', args: '30m' })
+  await clock.advance(3_000)
+  const before = world.reads
+  // Ten checks with no change: a stat each, no read.
+  await clock.advance(30_000)
+  expect(world.reads).toBe(before)
+
+  // Another chat writes: the next check reads it.
+  const board = JSON.parse(world.files.get(BOARD)?.text ?? '{}') as { presence: { rev: number } }
+  const back = { ...board, presence: { status: 'here', since: T0, until: null, rev: board.presence.rev + 1, by: 'panel' } }
+  world.files.set(BOARD, { text: JSON.stringify(back), version: 5_000 })
+  await clock.advance(3_000)
+  expect(world.reads).toBe(before + 1)
+  const status = await $.command.run({ command: 'presence', args: 'status' })
+  expect(status.text).toContain('marked at this device')
 })
 
 test('an idle chat learns of the away with its next prompt, once', async ($, on) => {
@@ -285,19 +326,21 @@ test('/presence debug says where the interface stands', async ($, on) => {
   await start($)
   const before = await $.command.run({ command: 'presence', args: 'debug' })
   expect(before.text).toContain('terminal session: no')
-  expect(before.text).toContain('label above the message box: not drawn')
+  expect(before.text).toContain('label drawn on: nothing yet')
+  expect(before.text).toContain('panel: not open')
+  expect(before.text).toContain('one check of the shared file every 3 s; running')
 
   const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
   await band.unmount()
   const after = await $.command.run({ command: 'presence', args: 'debug' })
-  expect(after.text).toContain('label above the message box: drawn')
+  expect(after.text).toContain('label drawn on: desktop')
 })
 
 /** What the label's Presence title says, as every app reads it. */
 const titleOf = async (band: { find: (query: { key: string }) => Promise<{ props: Record<string, unknown> } | undefined> }) =>
   String((await band.find({ key: 'band-header' }))?.props.label ?? '')
 
-test('the label shows on desktop, a phone and VS Code, and not in the terminal', async ($, on) => {
+test('the label shows on desktop, a phone and VS Code, and stays out of a terminal while here', async ($, on) => {
   engine(on)
   await start($)
   for (const surface of ['desktop', 'mobile', 'vscode'] as const) {
@@ -328,34 +371,40 @@ test('on a narrow screen the label shortens its titles', async ($, on) => {
   const phone = await $.ui.mount({ ...BAND, surface: 'mobile', props: { ...BAND.props, bodyColumns: 40 } })
   expect(await titleOf(phone)).toContain('Presence: Here')
   expect(String((await phone.find({ key: 'band-responses' }))?.props.label)).toContain('Response: Default')
-  // The panel opened with the chat, so the short button closes it.
-  expect((await phone.find({ key: 'band-panel' }))?.props.label).toBe('Close')
+  // Nothing opened the panel, so the short button opens it.
+  expect((await phone.find({ key: 'band-panel' }))?.props.label).toBe('Panel')
   await phone.unmount()
 })
 
-test('the desktop app opens the panel by itself, and the label opens it in one click', async ($, on) => {
+for (const surface of ['desktop', 'vscode', 'mobile', 'terminal'] as const) {
+  test(`nothing opens the side panel by itself (${surface})`, async ($, on) => {
+    const { clock, world } = engine(on, surface)
+    await start($, surface)
+    await $.prompt.submit({ text: 'Carry on.', origin: { kind: 'composer' } } as never)
+    await clock.advance(30_000)
+    expect(world.opened).toEqual([])
+  })
+}
+
+test('the label opens and closes the panel in one click on the desktop app', async ($, on) => {
   const { world } = engine(on)
   await start($)
-  expect(world.opened).toEqual(['presence'])
-
-  // Already open: a prompt or the app attaching again leaves it be.
-  await $.prompt.submit({ text: 'Carry on.', origin: { kind: 'composer' } } as never)
-  await $.session.attach({ surface: 'desktop', clientId: 'app-2' } as never)
-  expect(world.opened).toEqual(['presence'])
-
-  // The label's button closes the open panel, and it then stays closed in this chat...
   const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await band.find({ key: 'band-panel' }))?.props.label).toBe('Open panel')
+
+  await band.press({ key: 'band-panel' })
+  expect(world.opened).toEqual(['presence'])
   expect((await band.find({ key: 'band-panel' }))?.props.label).toBe('Close panel')
+
+  // Closed, it stays closed: a prompt does not bring it back.
   await band.press({ key: 'band-panel' })
   expect(world.isOpen).toBe(false)
   expect((await band.find({ key: 'band-panel' }))?.props.label).toBe('Open panel')
   await $.prompt.submit({ text: 'Next.', origin: { kind: 'composer' } } as never)
   expect(world.opened).toEqual(['presence'])
 
-  // ...until the same button opens it again.
   await band.press({ key: 'band-panel' })
   expect(world.opened).toEqual(['presence', 'presence'])
-  expect((await band.find({ key: 'band-panel' }))?.props.label).toBe('Close panel')
   await band.unmount()
 })
 
@@ -363,11 +412,12 @@ test('the panel button follows the Presence pane alone: hidden counts as closed'
   const { world, clock } = engine(on)
   await start($)
   const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await band.press({ key: 'band-panel' })
   expect((await band.find({ key: 'band-panel' }))?.props.label).toBe('Close panel')
 
   // Another pane comes to the front, or the side panel is put away: Presence is not on screen.
   world.isShown = false
-  await clock.advance(1_000)
+  await clock.advance(3_000)
   expect((await band.find({ key: 'band-panel' }))?.props.label).toBe('Open panel')
 
   // The button then brings Presence back rather than closing it.
@@ -395,39 +445,6 @@ test('the label options sit unframed in one column', async ($, on) => {
   await band.unmount()
 })
 
-test('a typed prompt places a panel the app held back for want of width', async ($, on) => {
-  const { world } = engine(on)
-  await start($)
-  world.isOpen = false
-  world.opened.length = 0
-  await $.prompt.submit({ text: 'Go on.', origin: { kind: 'composer' } } as never)
-  expect(world.opened).toEqual(['presence'])
-})
-
-test('the side panel stands in where an app draws no label', async ($, on) => {
-  const { clock, world } = engine(on, 'vscode')
-  await start($, 'vscode')
-  expect(world.opened).toEqual([])
-  await clock.advance(9_000)
-  expect(world.opened).toEqual(['presence'])
-})
-
-test('a change another chat writes to the shared file reaches this chat', async ($, on) => {
-  const { clock, world } = engine(on)
-  await start($)
-  await $.command.run({ command: 'away', args: '30m' })
-  expect(world.files.get(BOARD)?.text).toContain('"away"')
-
-  // Another chat, running another install of the plugin, marks the person back.
-  const board = JSON.parse(world.files.get(BOARD)?.text ?? '{}') as { presence: { rev: number } }
-  const back = { ...board, presence: { status: 'here', since: T0, until: null, rev: board.presence.rev + 1, by: 'panel' } }
-  world.files.set(BOARD, { text: JSON.stringify(back), version: 999 })
-  await clock.advance(1_000)
-
-  const status = await $.command.run({ command: 'presence', args: 'status' })
-  expect(status.text).toContain('marked at this device')
-})
-
 test('a half-written shared file does not reset the status', async ($, on) => {
   const { clock, world } = engine(on)
   await start($)
@@ -437,15 +454,6 @@ test('a half-written shared file does not reset the status', async ($, on) => {
 
   const status = await $.command.run({ command: 'presence', args: 'status' })
   expect(status.text).toContain('marked away')
-})
-
-test('away from the desktop app, no side panel where the label is drawn', async ($, on) => {
-  const { clock, world } = engine(on, 'vscode')
-  await start($, 'vscode')
-  const band = await $.ui.mount({ ...BAND, surface: 'vscode' })
-  await clock.advance(9_000)
-  expect(world.opened).toEqual([])
-  await band.unmount()
 })
 
 test('the model can queue items while away, and they come back when the person returns', async ($, on) => {

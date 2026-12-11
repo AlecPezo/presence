@@ -63,10 +63,7 @@ declare module 'claude-code' {
       elsewhere: Shaped<Elsewhere[]>
       told: Shaped<Told>
       isBusy: boolean
-      isTerminal: boolean
-      /** When the person last closed the panel by hand, ms since the epoch; 0 for never. */
-      closedAt: number
-      /** Whether the side panel is open and placed, as the plugin last saw it. */
+      /** Whether the Presence pane is placed and is the one the side panel shows. */
       isPanelOpen: boolean
       /** The response profiles, as the shared board last had them, by name. */
       profiles: Shaped<Record<string, string>>

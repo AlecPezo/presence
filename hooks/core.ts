@@ -192,17 +192,6 @@ export const formatClock = (ms: number): string => {
   }
 }
 
-/** A countdown: `18:42`, or `1:05:09` past an hour. */
-export const formatLeft = (ms: number): string => {
-  const total = Math.max(0, Math.ceil(ms / 1000))
-  const hours = Math.floor(total / 3600)
-  const minutes = Math.floor((total % 3600) / 60)
-  const seconds = total % 60
-  const ss = String(seconds).padStart(2, '0')
-
-  return hours > 0 ? `${hours}:${String(minutes).padStart(2, '0')}:${ss}` : `${minutes}:${ss}`
-}
-
 /** `15 min`, `1 hr`, `1 hr 30 min`. */
 export const formatSpan = (minutes: number): string => {
   const hours = Math.floor(minutes / 60)
@@ -294,7 +283,7 @@ export const statusSentence = (p: Presence, now: number): string => {
     return `You are marked away since ${formatClock(p.since)}, with no timer.`
   }
 
-  return `You are marked away until about ${formatClock(p.until)} (${formatLeft(p.until - now)} left).`
+  return `You are marked away until about ${formatClock(p.until)} (${formatSpan(Math.max(1, Math.ceil((p.until - now) / MINUTE)))} left).`
 }
 
 const backBy = (p: Presence, now: number): string =>

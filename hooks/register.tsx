@@ -9,7 +9,6 @@ import {
   asBoard,
   emptyBoard,
   formatClock,
-  formatLeft,
   formatSpan,
   heldLines,
   holdReason,
@@ -47,6 +46,10 @@ const MAX_HELD = 30
 const STALE_HELD_MS = 12 * 60 * MINUTE
 /** The tool the model calls to leave the person an item while they're away. */
 const QUEUE_TOOL = 'queue_for_user'
+/** How often a chat looks for another chat's change: one stat of the shared file, read only when it changed. */
+const POLL_MS = 3000
+/** How long after the person is back an idle chat asks for what waited: a command's hook has let go of the turn by then. */
+const RESUME_DELAY_MS = 500
 
 // Change a tag when its value's fields change: it declines what an earlier
 // version stored, which outlives a reload.
@@ -68,55 +71,45 @@ const chatResponseAtom = atom({ plugin: 'presence', key: 'chatResponse' } as con
 const bandOpenAtom = atom({ plugin: 'presence', key: 'bandOpen' } as const, '')
 const paneTabAtom = atom({ plugin: 'presence', key: 'paneTab' } as const, 'presence')
 const busyAtom = atom({ plugin: 'presence', key: 'isBusy' } as const, false)
-const terminalAtom = atom({ plugin: 'presence', key: 'isTerminal' } as const, false)
-/** When the person closed the panel by hand (0: not since it was last opened on their ask). */
-const closedAtom = atom({ plugin: 'presence', key: 'closedAt' } as const, 0)
-/** Whether the side panel is open and placed, as this plugin last opened or saw it closed. */
+/** Whether the Presence pane is placed and is the one the side panel shows. */
 const panelOpenAtom = atom({ plugin: 'presence', key: 'isPanelOpen' } as const, false)
 const engineMode = { plugin: 'engine', key: 'mode' } as const
 
 // This load's own working values: a reload starts them over, and `register`
 // and `session.start` run again.
-let ticker: { cancel: () => void } | undefined
-let isTicking = false
-let ticks = 0
+let poller: { cancel: () => void } | undefined
+let isPolling = false
 let project = 'this chat'
 /** The `since` of the away this session last sent a notification for. */
 let notifiedFor = -1
-let statusLine: string | undefined
-/** Set when the person came back to an idle chat with things waiting: the ticker sends this prompt. */
+/** Set when the person came back to an idle chat with things waiting: sent as a prompt a moment later. */
 let resumePrompt: string | undefined
-/** The revision this session last wrote, to tell its own changes from another chat's or the timer's. */
-let writtenRev = -1
-/** The presence this load last mirrored, so a tick that finds no change touches no state. */
+/** The presence this load last mirrored, so a poll that finds no change touches no state. */
 let seen: Presence | undefined
 let sessionId = ''
 let isTerminalSession = false
-/** For `/presence debug`: what the last open of the panel answered, and the surfaces that attached. */
+/** Mirrors `busyAtom`, so a state change costs no read. */
+let isBusyNow = false
+/** Whether this plugin has its pane open (placed or not): only then is its visibility checked. */
+let isPaneOpen = false
+/** The minutes left the label last showed, so the countdown redraws once a minute, not every poll. */
+let shownMinute = -1
+/** The other chats' held counts as last drawn, to redraw only on a change. */
+let seenElsewhere = '[]'
+/** For `/presence debug`: what the last open of the panel answered, and where the label was drawn. */
 let lastOpen = 'not opened yet'
-const attachedSurfaces: string[] = []
+const labelSurfaces = new Set<string>()
 
-// A short trace of what the app did with the panel, kept in memory for
-// `/presence debug`: where it was seated, opens, closes, attaches.
+// A short trace kept in memory for `/presence debug`: start, opens, closes, panel seats.
 const traceLines: string[] = []
 const tracedRenders = new Set<string>()
 
-/** Whether an app drew the label above the message box; where none does, the side panel stands in. */
-let hasBandRendered = false
-/** The tick at which to check for the label, after a start or an attach; 0 for none pending. */
-let bandCheckTick = 0
-const BAND_WAIT_TICKS = 8
-
 const trace = (line: string): void => {
   traceLines.push(`${new Date().toISOString().slice(11, 19)} ${line}`)
-  if (traceLines.length > 40) {
-    traceLines.splice(0, traceLines.length - 40)
+  if (traceLines.length > 30) {
+    traceLines.splice(0, traceLines.length - 30)
   }
 }
-
-/** While here, the store is read every this many ticks; while away, every tick (the countdown). */
-const HERE_POLL_TICKS = 3
-const ELSEWHERE_TICKS = 10
 
 // ---- the shared board ---------------------------------------------------------
 //
@@ -139,6 +132,9 @@ const pathOfBoard = async ($: Dollar): Promise<string> => {
 
 type BoardRead = { board: Board; version: number | undefined }
 
+/** The board as this chat last read or wrote it: a stat that finds the same version skips the read. */
+let cached: { board: Board; version: number } | undefined
+
 /** The board and the version it stands at; undefined when it could not be read whole (mid-write). */
 const readBoard = async ($: Dollar): Promise<BoardRead | undefined> => {
   const path = await pathOfBoard($)
@@ -148,10 +144,15 @@ const readBoard = async ($: Dollar): Promise<BoardRead | undefined> => {
   } catch {
     return { board: emptyBoard(), version: 0 }
   }
+  if (cached !== undefined && cached.version === version) {
+    return cached
+  }
   try {
     const text = await $.fs.read(path)
+    const board = asBoard(JSON.parse(typeof text === 'string' ? text : ''))
+    cached = version === undefined ? undefined : { board, version }
 
-    return { board: asBoard(JSON.parse(typeof text === 'string' ? text : '')), version }
+    return { board, version }
   } catch {
     return undefined
   }
@@ -161,13 +162,18 @@ const readBoard = async ($: Dollar): Promise<BoardRead | undefined> => {
 const writeBoard = async ($: Dollar, board: Board, version: number | undefined): Promise<boolean> => {
   const path = await pathOfBoard($)
   const text = JSON.stringify(board, null, 2)
+  cached = undefined
   if (version === undefined) {
     await $.fs.write(path, text)
 
     return true
   }
+  const written = await $.fs.write(path, text, { ifVersion: version })
+  if (written.isSet && written.version !== undefined) {
+    cached = { board, version: written.version }
+  }
 
-  return (await $.fs.write(path, text, { ifVersion: version })).isSet
+  return written.isSet
 }
 
 /** Applies `change` to the board, again on a miss; the board as written, or undefined. */
@@ -208,9 +214,9 @@ const adoptProfiles = async ($: Dollar, profiles: Record<string, string>): Promi
 const currentResponse = async ($: Dollar): Promise<Response> =>
   responseFor(await read($, profilesAtom), await read($, chatProfileAtom), await read($, chatResponseAtom))
 
-/** Reads the shared presence; an away whose timer ran out turns back to here. */
-const readShared = async ($: Dollar, at?: number): Promise<Presence> => {
-  const got = await readBoard($)
+/** Reads the shared presence (from `read` when given); an away whose timer ran out turns back to here. */
+const readShared = async ($: Dollar, at?: number, read?: BoardRead): Promise<Presence> => {
+  const got = read ?? (await readBoard($))
   if (got === undefined) {
     return seen ?? DEFAULT_PRESENCE
   }
@@ -245,7 +251,6 @@ const changeShared = async (
   if (written === undefined) {
     throw new Error('presence: could not write the shared status')
   }
-  writtenRev = written.rev
   await adopt($, written)
 
   return written
@@ -305,7 +310,6 @@ const adopt = async ($: Dollar, p: Presence, at?: number): Promise<void> => {
       }
     }
   }
-  await refreshStatusLine($)
   await tellIfRunning($, p, now)
 }
 
@@ -317,7 +321,7 @@ const appendNote = async ($: Dollar, text: string): Promise<void> => {
 
 /** A running chat hears a change at its next model request; an idle one with its next prompt. */
 const tellIfRunning = async ($: Dollar, p: Presence, now: number): Promise<void> => {
-  if (!(await read($, busyAtom))) {
+  if (!isBusyNow) {
     return
   }
   const response = await currentResponse($)
@@ -344,13 +348,16 @@ const mySessionId = async ($: Dollar): Promise<string> => {
   return sessionId
 }
 
+/** Writes this chat's held count to the board; a chat that ended without saying so is dropped then. */
 const publishHeld = async ($: Dollar, held: readonly HeldRequest[]): Promise<void> => {
   const mine = await mySessionId($)
   await updateBoard($, (board, now) => {
     if (held.length === 0 && board.held[mine] === undefined) {
       return undefined
     }
-    const rest = Object.fromEntries(Object.entries(board.held).filter(([id]) => id !== mine))
+    const rest = Object.fromEntries(
+      Object.entries(board.held).filter(([id, record]) => id !== mine && now - record.at <= STALE_HELD_MS),
+    )
     const record: HeldRecord = { project, count: held.length, at: now }
 
     return { ...board, held: held.length === 0 ? rest : { ...rest, [mine]: record } }
@@ -363,7 +370,6 @@ const clearHeld = async ($: Dollar): Promise<void> => {
   }
   await update($, heldAtom, () => [])
   await publishHeld($, [])
-  await refreshStatusLine($)
 }
 
 /** Holds a call that needs the person while they're away: the reason the model reads, else undefined. */
@@ -391,7 +397,6 @@ const holdIfAway = async ($: Dollar, tool: string, input: unknown): Promise<stri
     await appendNote($, note)
   }
   await publishHeld($, held)
-  await refreshStatusLine($)
   if (notifiedFor !== p.since) {
     notifiedFor = p.since
     await notify($, `Claude in ${project} is holding a request until you're back: ${item.summary}`, 'held')
@@ -402,22 +407,26 @@ const holdIfAway = async ($: Dollar, tool: string, input: unknown): Promise<stri
 
 /**
  * After the person says they're back: an idle chat with held requests asks for
- * them again. The ticker submits the prompt, a moment later: a command's own
- * hook may not, since the prompt would wait on the turn that hook holds.
+ * them again. A timer submits the prompt a moment later: a command's own hook
+ * may not, since the prompt would wait on the turn that hook holds.
  */
 const resumeIfIdle = async ($: Dollar): Promise<boolean> => {
   const held = await read($, heldAtom)
-  if (held.length === 0 || (await read($, busyAtom))) {
+  if (held.length === 0 || isBusyNow) {
     return false
   }
   resumePrompt = resumeText(held)
   await clearHeld($)
+  $.clock.after(RESUME_DELAY_MS, () => {
+    void resumeIfWanted($).catch(() => undefined)
+  })
 
   return true
 }
 
+/** Sends the waiting resume prompt once the chat is idle (here, or when its turn ends). */
 const resumeIfWanted = async ($: Dollar): Promise<void> => {
-  if (resumePrompt === undefined || (await read($, busyAtom))) {
+  if (resumePrompt === undefined || isBusyNow) {
     return
   }
   const text = resumePrompt
@@ -438,7 +447,6 @@ const queueForUser = async ($: Dollar, item: string, needs: string): Promise<str
   }
   const held = await update($, heldAtom, list => [...list, entry].slice(-MAX_HELD))
   await publishHeld($, held)
-  await refreshStatusLine($)
   if (p.status !== 'away') {
     return 'Queued. The user is at their device right now, so you can also ask them directly.'
   }
@@ -446,26 +454,15 @@ const queueForUser = async ($: Dollar, item: string, needs: string): Promise<str
   return `Queued (${held.length} waiting). It will be shown to the user, and handed back to you, as soon as they are back. Carry on with what doesn't need them.`
 }
 
-const refreshElsewhere = async ($: Dollar): Promise<void> => {
-  const got = await readBoard($)
-  if (got === undefined) {
-    return
-  }
+/** The other chats holding requests, from a board already read; drawn again only on a change. */
+const refreshElsewhere = async ($: Dollar, board: Board, now: number): Promise<void> => {
   const mine = await mySessionId($)
-  const now = await $.clock.now()
-  const entries = Object.entries(got.board.held)
-  if (entries.some(([, record]) => now - record.at > STALE_HELD_MS)) {
-    // A chat that ended without saying so: its entry is dropped.
-    await updateBoard($, board => ({
-      ...board,
-      held: Object.fromEntries(Object.entries(board.held).filter(([, record]) => now - record.at <= STALE_HELD_MS)),
-    }))
-  }
-  const found: Elsewhere[] = entries
+  const found: Elsewhere[] = Object.entries(board.held)
     .filter(([id, record]) => id !== mine && record.count > 0 && now - record.at <= STALE_HELD_MS)
     .map(([id, record]) => ({ sessionId: id, project: record.project, count: record.count }))
-  const before = await read($, elsewhereAtom)
-  if (JSON.stringify(before) !== JSON.stringify(found)) {
+  const text = JSON.stringify(found)
+  if (text !== seenElsewhere) {
+    seenElsewhere = text
     await update($, elsewhereAtom, () => found)
   }
 }
@@ -477,27 +474,6 @@ const notify = async ($: Dollar, text: string, key: string): Promise<void> => {
     await $.ui.notify(text, { title: 'Claude Code · Presence', key })
   } catch {
     // Notifications are a courtesy: a refusal changes nothing here.
-  }
-}
-
-/** The terminal's line under the prompt while away, or while held requests wait. */
-const refreshStatusLine = async ($: Dollar): Promise<void> => {
-  if (!isTerminalSession) {
-    return
-  }
-  const p = await read($, presenceAtom)
-  const held = await read($, heldAtom)
-  let text: string | undefined
-  if (p.status === 'away') {
-    const back = p.until === null ? 'no timer' : `back ~${formatClock(p.until)}`
-    const waiting = held.length > 0 ? ` · ${held.length} held` : ''
-    text = `◐ Away · ${back}${waiting} · /back when you return`
-  } else if (held.length > 0) {
-    text = `● Back · ${plural(held.length, 'request')} held while you were away · tell Claude to go ahead`
-  }
-  if (text !== statusLine) {
-    statusLine = text
-    $.ui.status(text)
   }
 }
 
@@ -579,6 +555,67 @@ const responsesTab = async ($: Dollar, e: ResolveInput<'Pane'>) => {
   )
 }
 
+/**
+ * The terminal's label: one line, and only while it matters (away, or requests
+ * waiting), so a terminal at work keeps its band to itself. Plain characters
+ * any terminal font has. The buttons take a key once the band has the focus
+ * (ctrl+x tab, or a click): b, e, c, x; the commands work in any terminal.
+ */
+const terminalLabel = async ($: Dollar, e: ResolveInput<'AbovePrompt'>) => {
+  const p = await read($, presenceAtom)
+  const held = await read($, heldAtom)
+  const isAway = p.status === 'away'
+  if (!isAway && held.length === 0) {
+    return undefined
+  }
+  if (!labelSurfaces.has('terminal')) {
+    labelSurfaces.add('terminal')
+    trace('label drawn on terminal')
+  }
+  const { Box, Button, Text } = $.ui.resolve(e)
+  const now = Math.max(await read($, nowAtom), p.since)
+  const isBusy = await read($, busyAtom)
+  const left =
+    isAway && p.until !== null ? ` · ${formatSpan(Math.max(1, Math.ceil((p.until - now) / MINUTE)))} left` : ''
+
+  return (
+    <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1}>
+      <Text wrap="truncate-end">
+        <Text color={isAway ? 'warning' : 'success'}>{isAway ? '○' : '●'}</Text>
+        <Text weight="semibold">{isAway ? ` Presence: Away${left}` : ' Presence: Back'}</Text>
+        {held.length > 0 && <Text color="warning">{` · ${held.length} held`}</Text>}
+      </Text>
+      {isAway && (
+        <Button
+          key="band-back"
+          hotkey="b"
+          variant="primary"
+          label="I'm back"
+          onPress={async () => {
+            await setHere($, 'panel')
+            await resumeIfIdle($)
+          }}
+        />
+      )}
+      {isAway && p.until !== null && (
+        <Button
+          key="band-extend"
+          hotkey="e"
+          label={`+${EXTEND_MINUTES} min`}
+          onPress={() => extendAway($, EXTEND_MINUTES)}
+        />
+      )}
+      {!isAway && !isBusy && (
+        <Button key="band-continue" hotkey="c" variant="primary" label="Continue" onPress={() => resumeIfIdle($)} />
+      )}
+      {!isAway && <Button key="band-clear" hotkey="x" label="Clear" onPress={() => clearHeld($)} />}
+      <Text dimColor wrap="truncate-end">
+        {isAway ? '/back when you return' : '/presence status lists them'}
+      </Text>
+    </Box>
+  )
+}
+
 /** True while the Presence pane is drawn and is the one the side panel shows. */
 const isPaneShown = async ($: Dollar): Promise<boolean> => {
   const pane = (await $.ui.panes()).find(one => one.id === PANE)
@@ -586,41 +623,33 @@ const isPaneShown = async ($: Dollar): Promise<boolean> => {
   return pane?.isPlaced === true && pane.isShown
 }
 
-/**
- * Keeps the label's Open panel / Close panel word in step with the Presence
- * pane itself: hidden behind another tab or with the side panel put away, it
- * counts as closed. Other panes in the side panel never count.
- */
-const syncPanelOpen = async ($: Dollar): Promise<void> => {
-  const isShown = await isPaneShown($)
-  if ((await read($, panelOpenAtom)) !== isShown) {
-    await update($, panelOpenAtom, () => isShown)
+/** Sets the label's Open panel / Close panel word; a write only on a change. */
+const setPanelOpen = async ($: Dollar, isOpen: boolean): Promise<void> => {
+  if ((await read($, panelOpenAtom)) !== isOpen) {
+    await update($, panelOpenAtom, () => isOpen)
   }
 }
 
 /**
  * The label's panel button. It acts on the Presence pane only, never on the
  * app's other panes: when Presence is on screen it closes that pane, so it
- * leaves the side panel with it (the person's own close: it stays closed in
- * this chat until they open it again); otherwise it opens Presence, or brings
- * it to the front.
+ * leaves the side panel with it; otherwise it opens Presence, or brings it to
+ * the front from behind another tab or a side panel put away.
  */
 const togglePanel = async ($: Dollar): Promise<void> => {
   if (await isPaneShown($)) {
-    const now = Date.now()
-    await update($, closedAtom, () => now)
-    await update($, panelOpenAtom, () => false)
+    await setPanelOpen($, false)
     await $.ui.close({ id: PANE })
 
     return
   }
-  await openPane($, 'command')
+  await openPane($)
 }
 
 /** Opens the side panel on its Away responses tab: the settings and their descriptions. */
 const openSettings = async ($: Dollar): Promise<void> => {
   await update($, paneTabAtom, () => 'responses')
-  await openPane($, 'command')
+  await openPane($)
 }
 
 /** Opens one section of the label and closes the other; the open one closes. */
@@ -628,110 +657,92 @@ const toggleBand = ($: Dollar, section: 'presence' | 'responses'): Promise<unkno
   update($, bandOpenAtom, value => (value === section ? '' : section))
 
 /**
- * Opens the side panel. In the desktop app it opens by itself: at the chat's
- * start and when the app attaches (`auto`), which the app places only on a
- * window at least 144 columns wide (110 once the person has opened it), and
- * again with each prompt they send there (`answer`), which it places at any
- * width. `command` is their own ask (the label's Open panel button, a
- * command): it raises the panel, and it is the only way back for a panel they
- * closed by hand, which no automatic open touches in that chat.
+ * Opens the side panel, or raises it, always on the person's own ask (Open
+ * panel, Edit away responses, /presence open): nothing opens it by itself. In
+ * the terminal it docks beside the transcript or sits above the prompt, takes
+ * the keys, and Escape closes it.
  */
-const openPane = async ($: Dollar, how: 'auto' | 'answer' | 'command'): Promise<void> => {
-  const closedAt = await read($, closedAtom)
-  const pane = (await $.ui.panes()).find(one => one.id === PANE)
-  trace(
-    `openPane ${how}: closedAt=${closedAt} pane=${pane === undefined ? 'none' : `placed=${pane.isPlaced} shown=${pane.isShown}`}`,
-  )
-  if (how === 'command') {
-    if (closedAt > 0) {
-      await update($, closedAtom, () => 0)
-    }
-  } else if (closedAt > 0) {
-    // Closed by hand: it stays closed in this chat until /presence opens it again.
-    return
-  }
-  if (how !== 'command' && pane?.isPlaced === true) {
-    return
-  }
+const openPane = async ($: Dollar): Promise<void> => {
   try {
-    // `/presence` also asks the app to raise the panel, so a hidden one comes back to the front.
     const opened = await $.ui.open(
-      how === 'command'
-        ? { id: PANE, title: TITLE, placement: 'widget', focus: true }
-        : { id: PANE, title: TITLE, placement: 'widget' },
+      isTerminalSession
+        ? { id: PANE, title: TITLE, focus: true, closeOnEscape: true }
+        : { id: PANE, title: TITLE, placement: 'widget', focus: true },
     )
-    lastOpen = opened.isPlaced ? `placed (${how})` : `waiting (${how}): ${opened.reason}`
-    await update($, panelOpenAtom, () => opened.isPlaced)
+    isPaneOpen = true
+    lastOpen = opened.isPlaced ? 'placed' : `waiting: ${opened.reason}`
+    await setPanelOpen($, opened.isPlaced)
   } catch (error) {
-    lastOpen = `refused (${how}): ${error instanceof Error ? error.message : String(error)}`
+    lastOpen = `refused: ${error instanceof Error ? error.message : String(error)}`
   }
-  trace(`open ${how} -> ${lastOpen}`)
+  trace(`open -> ${lastOpen}`)
 }
 
-const tick = async ($: Dollar): Promise<void> => {
-  if (isTicking) {
+/** Redraws the countdown when the minutes it shows change: once a minute while away with a timer. */
+const showMinute = async ($: Dollar, p: Presence, now: number): Promise<void> => {
+  const minute = p.status === 'away' && p.until !== null ? Math.ceil((p.until - now) / MINUTE) : -1
+  if (minute !== shownMinute) {
+    shownMinute = minute
+    await update($, nowAtom, () => now)
+  }
+}
+
+/**
+ * The one background job: every few seconds, a stat of the shared file (read
+ * only when another chat changed it), the countdown when its minute turns, and
+ * the panel's visibility while it is open. Nothing else runs between events.
+ */
+const poll = async ($: Dollar): Promise<void> => {
+  if (isPolling) {
     return
   }
-  isTicking = true
+  isPolling = true
   try {
-    ticks += 1
-    // Away, every tick moves the countdown; here, a slower read still hears another chat.
-    const isAway = seen?.status === 'away'
-    if (isAway || ticks % HERE_POLL_TICKS === 0) {
-      const now = await $.clock.now()
-      const p = await readShared($, now)
+    const got = await readBoard($)
+    const now = await $.clock.now()
+    if (got !== undefined) {
+      const p = await readShared($, now, got)
       await adopt($, p, now)
-      // The countdown: every second where an app draws it, every minute for a
-      // terminal chat (a phone over Remote Control may still draw its label).
-      if (p.status === 'away' && (!isTerminalSession || ticks % 60 === 0)) {
-        await update($, nowAtom, () => now)
-      }
+      await showMinute($, p, now)
+      await refreshElsewhere($, got.board, now)
     }
-    if (bandCheckTick > 0 && ticks >= bandCheckTick) {
-      bandCheckTick = 0
-      if (!hasBandRendered && !isTerminalSession) {
-        trace('no app drew the label: opening the side panel instead')
-        await openPane($, 'auto')
-      }
-    }
-    if (!isTerminalSession) {
-      await syncPanelOpen($)
-    }
-    await resumeIfWanted($)
-    if (ticks % ELSEWHERE_TICKS === 0) {
-      await refreshElsewhere($)
+    if (isPaneOpen) {
+      await setPanelOpen($, await isPaneShown($))
     }
   } finally {
-    isTicking = false
+    isPolling = false
   }
 }
 
-const startTicking = ($: Dollar): void => {
-  ticker?.cancel()
-  ticker = $.clock.every(1000, () => {
-    void tick($).catch(() => undefined)
+const startPolling = ($: Dollar): void => {
+  poller?.cancel()
+  poller = $.clock.every(POLL_MS, () => {
+    void poll($).catch(() => undefined)
   })
 }
 
+/** The commands and the queue tool, registered side by side rather than one after another. */
 const registerCommands = async ($: Dollar): Promise<void> => {
-  await $.command.register({
-    name: 'presence',
-    description: "Set whether you're at this device; Claude holds requests while you're away",
-    argumentHint: '[away 30m | back | status]',
-    immediate: true,
-  })
-  await $.command.register({
-    name: 'away',
-    description: 'Mark yourself away: Claude holds anything that needs you until you return',
-    argumentHint: '[15m | 1h | no timer]',
-    immediate: true,
-  })
-  await $.command.register({
-    name: 'back',
-    description: 'Mark yourself back at this device; Claude asks for anything it held',
-    immediate: true,
-  })
-  await registerQueueTool($)
+  await Promise.all([
+    $.command.register({
+      name: 'presence',
+      description: "Set whether you're at this device; Claude holds requests while you're away",
+      argumentHint: '[away 30m | back | status | open | settings]',
+      immediate: true,
+    }),
+    $.command.register({
+      name: 'away',
+      description: 'Mark yourself away: Claude holds anything that needs you until you return',
+      argumentHint: '[15m | 1h | no timer]',
+      immediate: true,
+    }),
+    $.command.register({
+      name: 'back',
+      description: 'Mark yourself back at this device; Claude asks for anything it held',
+      immediate: true,
+    }),
+    registerQueueTool($),
+  ])
 }
 
 /** The model's queue tool; Presence works without it where a host refuses tools. */
@@ -872,6 +883,18 @@ const deleteProfile = async ($: Dollar, name: string): Promise<void> => {
 /** Where a prompt or command came from; the engine stamps it, but read it as possibly absent. */
 const originOf = (origin: { kind: string } | undefined): string | undefined => origin?.kind
 
+/** The version in this copy's own manifest, so a report says which copy runs. */
+const versionOf = async ($: Dollar): Promise<string> => {
+  try {
+    const text = await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`)
+    const version = (JSON.parse(typeof text === 'string' ? text : '') as { version?: unknown }).version
+
+    return typeof version === 'string' ? version : 'unknown'
+  } catch {
+    return 'unknown'
+  }
+}
+
 /** `/presence debug`: what this load sees, for tracking down a panel that doesn't show. */
 const debugReport = async ($: Dollar, p: Presence, now: number): Promise<string> => {
   const panes = await $.ui.panes()
@@ -880,15 +903,15 @@ const debugReport = async ($: Dollar, p: Presence, now: number): Promise<string>
   const held = await read($, heldAtom)
   const lines = [
     'Presence debug',
+    `  plugin: ${$.plugin.name} ${await versionOf($)} at ${$.plugin.root}`,
     `  status: ${statusSentence(p, now)} (rev ${p.rev}, set by ${p.by})`,
-    `  surfaces now: ${(await $.session.surfaces()).join(', ') || 'none'}; attached since load: ${attachedSurfaces.join(', ') || 'none'}`,
-    `  terminal session: ${isTerminalSession ? 'yes' : 'no'}; permission mode: ${mode ?? 'unknown'}`,
-    `  panel: ${mine === undefined ? 'not open' : `open, ${mine.isPlaced ? 'placed' : 'waiting undrawn'}, ${mine.isShown ? 'shown' : 'not the shown pane'}`}; closed by hand: ${(await read($, closedAtom)) > 0 ? 'yes (Open panel in the label, or /presence, reopens it)' : 'no'}`,
-    `  label above the message box: ${hasBandRendered ? 'drawn' : 'not drawn by any app yet'}; side panel last open: ${lastOpen}`,
-    `  held here: ${held.length}; Claude last told: ${(await read($, toldAtom)).status}; busy: ${(await read($, busyAtom)) ? 'yes' : 'no'}`,
-    `  plugin: ${$.plugin.name} at ${$.plugin.root}`,
+    `  surfaces: ${(await $.session.surfaces()).join(', ') || 'none'}; terminal session: ${isTerminalSession ? 'yes' : 'no'}; permission mode: ${mode ?? 'unknown'}`,
+    `  label drawn on: ${[...labelSurfaces].join(', ') || 'nothing yet'}`,
+    `  panel: ${mine === undefined ? 'not open' : `open, ${mine.isPlaced ? 'placed' : 'waiting undrawn'}, ${mine.isShown ? 'shown' : 'not the shown pane'}`}; last open: ${lastOpen}`,
+    `  held here: ${held.length}; other chats holding: ${(await read($, elsewhereAtom)).length}; Claude last told: ${(await read($, toldAtom)).status}; busy: ${isBusyNow ? 'yes' : 'no'}`,
+    `  background: one check of the shared file every ${POLL_MS / 1000} s; ${poller === undefined ? 'not running' : 'running'}`,
     '  recent:',
-    ...traceLines.slice(-15).map(line => `    ${line}`),
+    ...traceLines.slice(-12).map(line => `    ${line}`),
   ]
 
   return lines.join('\n')
@@ -912,7 +935,7 @@ const backText = async ($: Dollar, held: readonly HeldRequest[], hasResumed: boo
     return `Welcome back. Claude held ${plural(held.length, 'request')} while you were away and will ask for them now:\n${list}`
   }
 
-  return (await read($, busyAtom))
+  return isBusyNow
     ? `Welcome back. Claude held ${plural(held.length, 'request')} while you were away and has been told to ask for them:\n${list}`
     : `Welcome back. Claude held ${plural(held.length, 'request')} while you were away:\n${list}`
 }
@@ -976,53 +999,27 @@ const pickCommand = async ($: Dollar, p: Presence, now: number): Promise<Command
 // ---- the hooks --------------------------------------------------------------------
 
 export const register: Register = on => {
+  // The chat's start waits on this hook, so it does only the cheap part: the
+  // commands and the queue tool (about a second of the engine's own work) are
+  // registered behind it. Nothing opens the side panel: that is the person's ask.
   on('session.start', async ($, e, next) => {
     const started = await next(e)
+    isTerminalSession = e.surface === 'terminal'
+    trace(`start: surface=${String(e.surface)}`)
+    void registerCommands($).catch(error => {
+      trace(`commands not registered: ${error instanceof Error ? error.message : String(error)}`)
+    })
     project = projectName(await $.session.cwd())
     sessionId = await $.session.id()
-    isTerminalSession = e.surface === 'terminal'
-    trace(`start: surface=${String(e.surface)} surfaces=[${(await $.session.surfaces()).join(',')}]`)
-    await update($, terminalAtom, () => isTerminalSession)
-    await registerCommands($)
     await adopt($, await readShared($))
-    await refreshStatusLine($)
-    startTicking($)
-    if (!isTerminalSession) {
-      if ((await $.session.surfaces()).includes('desktop')) {
-        // The desktop app keeps the panel open beside the chat.
-        await openPane($, 'auto')
-      } else {
-        // Elsewhere the label above the message box is the interface; the side
-        // panel stands in only where no app draws it within a few seconds.
-        bandCheckTick = ticks + BAND_WAIT_TICKS
-      }
+    // A reload of the plugin keeps an open pane up: find it again.
+    isPaneOpen = (await $.ui.panes()).some(pane => pane.id === PANE)
+    if (isPaneOpen) {
+      await setPanelOpen($, await isPaneShown($))
     }
+    startPolling($)
 
     return started
-  })
-
-  on('session.attach', async ($, e, next) => {
-    const size = e.viewport === undefined ? 'size unknown' : `${e.viewport.columns}x${e.viewport.rows}`
-    attachedSurfaces.push(`${e.surface} (${size})`)
-    trace(`attach: ${e.surface} ${e.clientId} ${size} fullscreen=${String(e.viewport?.isFullscreen)}`)
-    const attached = await next(e)
-    try {
-      if (!isTerminalSession && e.surface === 'desktop') {
-        await openPane($, 'auto')
-      } else if (e.surface !== 'terminal' && !isTerminalSession && !hasBandRendered) {
-        bandCheckTick = ticks + BAND_WAIT_TICKS
-      }
-    } catch (error) {
-      trace(`attach open failed: ${error instanceof Error ? error.message : String(error)}`)
-    }
-
-    return attached
-  }).catch(($, e, next) => next(e))
-
-  on('session.detach', ($, e, next) => {
-    trace(`detach: ${JSON.stringify(e)}`)
-
-    return next(e)
   })
 
   on('session.end', async ($, e, next) => {
@@ -1041,7 +1038,8 @@ export const register: Register = on => {
       await update($, toldAtom, () => NOT_TOLD)
       await update($, heldAtom, () => [])
     } else {
-      ticker?.cancel()
+      poller?.cancel()
+      poller = undefined
     }
 
     return next(e)
@@ -1049,11 +1047,18 @@ export const register: Register = on => {
 
   on('session.state', async ($, e, next) => {
     const isRunning = e.status !== 'idle'
-    if ((await read($, busyAtom)) !== isRunning) {
+    if (isBusyNow !== isRunning) {
+      isBusyNow = isRunning
       await update($, busyAtom, () => isRunning)
     }
-    if (e.status === 'waiting' && (await read($, presenceAtom)).status === 'away') {
+    if (e.status === 'waiting' && seen?.status === 'away') {
       await notify($, `Claude in ${project} is waiting on you (${e.waitingFor ?? 'input'}).`, 'waiting')
+    }
+    if (!isRunning && resumePrompt !== undefined) {
+      // Back while this chat was busy with something typed meanwhile: ask once it is idle.
+      $.clock.after(RESUME_DELAY_MS, () => {
+        void resumeIfWanted($).catch(() => undefined)
+      })
     }
 
     return next(e)
@@ -1080,19 +1085,8 @@ export const register: Register = on => {
     const extra: string[] = []
     const waiting = await read($, heldAtom)
     if (p.status === 'here' && isTypedHere && waiting.length > 0) {
-      extra.push(`[Presence] Still waiting for the user from while they were away:\n${heldLines(waiting)}\nPresent these briefly alongside your answer.`)
+      extra.push(`[Presence] Still waiting for the user (held or queued earlier):\n${heldLines(waiting)}\nPresent these briefly alongside your answer.`)
       await clearHeld($)
-    }
-    // A prompt the person sent from idle is their own act: a panel the app held
-    // back for want of width is placed now. A queued one would not count.
-    trace(`prompt: origin=${String(origin)} meta=${String(e.isMeta)} queued=${e.turnId !== undefined} typedHere=${isTypedHere}`)
-    if (
-      isTypedHere &&
-      e.turnId === undefined &&
-      !isTerminalSession &&
-      (!hasBandRendered || (await $.session.surfaces()).includes('desktop'))
-    ) {
-      await openPane($, 'answer')
     }
     if (e.isMeta === true) {
       return next(e)
@@ -1121,7 +1115,8 @@ export const register: Register = on => {
     if (e.agentId !== undefined) {
       return next(e)
     }
-    if (!(await read($, busyAtom))) {
+    if (!isBusyNow) {
+      isBusyNow = true
       await update($, busyAtom, () => true)
     }
     const p = await readShared($)
@@ -1203,7 +1198,9 @@ export const register: Register = on => {
     const needs = typeof input.needs === 'string' ? input.needs : ''
 
     return { result: { message: await queueForUser($, item, needs) } }
-  })
+  }).catch(() => ({
+    deny: 'Presence could not record that item just now. Keep it in your summary for the user instead.',
+  }))
 
   on('command.run', { command: 'presence' }, async ($, e) => {
     const [verb = '', ...rest] = e.args.trim().split(/\s+/)
@@ -1229,19 +1226,25 @@ export const register: Register = on => {
     if (word === 'debug') {
       return { text: await debugReport($, p, now) }
     }
-    if ((word === 'settings' || word === 'responses-tab') && !isTerminalSession) {
+    const escapeNote = isTerminalSession ? ' Escape closes it.' : ''
+    if (word === 'settings' || word === 'responses-tab') {
       await openSettings($)
 
-      return answer(`Presence settings opened in the side panel (Away responses tab). ${lastOpen}.`)
+      return answer(`Presence settings opened in the side panel (Away responses tab): ${lastOpen}.${escapeNote}`)
     }
-    if (word !== '' && word !== 'open') {
+    if (word === 'open' || word === 'panel') {
+      await openPane($)
+
+      return answer(`${statusSentence(p, now)} Presence panel: ${lastOpen}.${escapeNote}`)
+    }
+    if (word !== '') {
       return goAwayCommand($, e.args)
     }
+    // Bare /presence: an app opens the panel; a terminal or a phone gets the quick picker.
     if (!isTerminalSession) {
       await update($, bandOpenAtom, () => 'presence')
-      // A phone over Remote Control gets the picker; anywhere else the panel opens.
-      if (word === 'open' || originOf(e.origin) !== 'bridge') {
-        await openPane($, 'command')
+      if (originOf(e.origin) !== 'bridge') {
+        await openPane($)
 
         return answer(`${statusSentence(p, now)} Presence panel: ${lastOpen}.`)
       }
@@ -1251,29 +1254,29 @@ export const register: Register = on => {
   })
 
   on('ui.close', async ($, e, next) => {
-    trace(`close: ${e.id} by ${e.origin.kind}`)
-    if (e.id === PANE && e.origin.kind === 'person') {
-      const now = Date.now()
-      await update($, closedAtom, () => now)
-    }
     if (e.id === PANE) {
-      await update($, panelOpenAtom, () => false)
+      trace(`close by ${e.origin.kind}`)
+      isPaneOpen = false
+      await setPanelOpen($, false)
     }
 
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  // The label above the message box, on every app that draws the band (desktop,
-  // a phone over Remote Control, VS Code). Line one holds two titles, Presence and
-  // Away response, with the actions at the right; the open title's options sit in
-  // a framed box beneath, one section at a time. The terminal keeps to its
-  // commands and status line, and a survey has the band to itself.
+  // The label above the message box. In an app (desktop, a phone over Remote
+  // Control, VS Code), line one holds two titles, Presence and Away response,
+  // with the actions at the right; the open title's options sit beneath in
+  // unframed rows, one section at a time. In a terminal it is one line, drawn
+  // only while away or while requests wait. A survey has the band to itself.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    if (e.surface === 'terminal' || e.props.hasSurvey) {
+    if (e.props.hasSurvey) {
       return next(e)
     }
-    if (!hasBandRendered) {
-      hasBandRendered = true
+    if (e.surface === 'terminal') {
+      return (await terminalLabel($, e)) ?? next(e)
+    }
+    if (!labelSurfaces.has(e.surface)) {
+      labelSurfaces.add(e.surface)
       trace(`label drawn on ${e.surface}`)
     }
     const { Box, Button, Text } = $.ui.resolve(e)
@@ -1298,7 +1301,7 @@ export const register: Register = on => {
           ? 'Here'
           : 'At this device'
     const heldNote = held.length > 0 ? ` · ${held.length} held` : ''
-    const dot = isAway ? '◐' : '●'
+    const dot = isAway ? '○' : '●'
     const presenceArrow = open === 'presence' ? '▾' : '▸'
     const responseArrow = open === 'responses' ? '▾' : '▸'
     const responseName = isNarrow ? 'Response' : 'Away response'
@@ -1397,7 +1400,7 @@ export const register: Register = on => {
             {caption(`Waiting (${held.length})`)}
             <Box flexDirection="column" flexGrow={1} flexShrink={1}>
               {held.slice(-3).map(item => (
-                <Text dimColor wrap="truncate-end">
+                <Text key={item.id} dimColor wrap="truncate-end">
                   {`${kindLabel(item.kind)}: ${item.summary} · ${formatClock(item.at)}`}
                 </Text>
               ))}
@@ -1465,15 +1468,17 @@ export const register: Register = on => {
     const isBusy = await read($, busyAtom)
     const isAway = p.status === 'away'
     const left = p.until === null ? undefined : Math.max(0, p.until - now)
-    const headline = isAway
-      ? left === undefined
-        ? 'Away · no timer'
-        : `Away · ${formatLeft(left)} left`
-      : 'At this device'
-    const dot = <Text color={isAway ? 'warning' : 'success'}>{isAway ? '◐' : '●'}</Text>
+    // Minutes, not seconds: the panel redraws once a minute while away, not every second.
+    const leftText = left === undefined ? '' : `${formatSpan(Math.max(1, Math.ceil(left / MINUTE)))} left`
+    const headline = isAway ? (left === undefined ? 'Away · no timer' : `Away · ${leftText}`) : 'At this device'
+    const dot = <Text color={isAway ? 'warning' : 'success'}>{isAway ? '○' : '●'}</Text>
+    // In the terminal the panel takes the keys, so its buttons answer to one each.
+    const isTerminal = e.surface === 'terminal'
+    const keyed = (hotkey: string) => (isTerminal ? { hotkey } : {})
     const backButton = (
       <Button
         key="back"
+        {...keyed('b')}
         variant="primary"
         label="I'm back"
         onPress={async () => {
@@ -1548,14 +1553,19 @@ export const register: Register = on => {
             label="Away timer"
             value={now - p.since}
             max={Math.max(1, p.until - p.since)}
-            valueText={`${formatLeft(left)} left`}
+            valueText={leftText}
             color="warning"
           />
         )}
         <Box flexDirection="row" flexWrap="wrap" gap={1}>
           {backButton}
           {p.until !== null && (
-            <Button key="extend" label={`+${EXTEND_MINUTES} min`} onPress={() => extendAway($, EXTEND_MINUTES)} />
+            <Button
+              key="extend"
+              {...keyed('e')}
+              label={`+${EXTEND_MINUTES} min`}
+              onPress={() => extendAway($, EXTEND_MINUTES)}
+            />
           )}
         </Box>
         <Text dimColor>Requests that need you are held, not shown. Claude keeps working on the rest.</Text>
@@ -1566,10 +1576,15 @@ export const register: Register = on => {
       <Box flexDirection="column">
         <Text>Step away for</Text>
         <Box flexDirection="row" flexWrap="wrap" gap={1}>
-          {PRESETS.map(minutes => (
-            <Button key={`away-${minutes}`} label={formatSpan(minutes)} onPress={() => setAway($, minutes, 'panel')} />
+          {PRESETS.map((minutes, index) => (
+            <Button
+              key={`away-${minutes}`}
+              {...keyed(String(index + 1))}
+              label={formatSpan(minutes)}
+              onPress={() => setAway($, minutes, 'panel')}
+            />
           ))}
-          <Button key="away-open" label="No timer" onPress={() => setAway($, null, 'panel')} />
+          <Button key="away-open" {...keyed('n')} label="No timer" onPress={() => setAway($, null, 'panel')} />
         </Box>
       </Box>
     )
@@ -1581,7 +1596,7 @@ export const register: Register = on => {
           {isAway ? `Held for you (${held.length})` : `Held while you were away (${held.length})`}
         </Text>
         {shown.map(item => (
-          <Text>
+          <Text key={item.id}>
             {`• ${kindLabel(item.kind)}: ${item.summary} `}
             <Text dimColor>{formatClock(item.at)}</Text>
           </Text>
@@ -1591,9 +1606,15 @@ export const register: Register = on => {
         {!isAway && (
           <Box flexDirection="row" flexWrap="wrap" gap={1}>
             {!isBusy && (
-              <Button key="continue" variant="primary" label="Continue" onPress={() => resumeIfIdle($)} />
+              <Button
+                key="continue"
+                {...keyed('c')}
+                variant="primary"
+                label="Continue"
+                onPress={() => resumeIfIdle($)}
+              />
             )}
-            <Button key="clear" label="Clear" onPress={() => clearHeld($)} />
+            <Button key="clear" {...keyed('x')} label="Clear" onPress={() => clearHeld($)} />
           </Box>
         )}
       </Box>
@@ -1610,7 +1631,11 @@ export const register: Register = on => {
             {`Other chats holding requests: ${elsewhere.map(other => `${other.project} (${other.count})`).join(', ')}`}
           </Text>
         )}
-        <Text dimColor>Applies to every running chat on this machine. Also: /away, /back, /presence.</Text>
+        <Text dimColor>
+          {isTerminal
+            ? 'Keys: 1-4 step away, n no timer, b back, e +15 min, c continue, x clear. Escape closes.'
+            : 'Applies to every running chat on this machine. Also: /away, /back, /presence.'}
+        </Text>
       </Box>
     )
   })

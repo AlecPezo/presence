@@ -5,8 +5,8 @@ Tell Claude whether you're at your device. While you're away, anything that need
 ## Using it
 
 - **Label above the message box** (desktop app, phone and VS Code): two titles, **Presence** (your status, the countdown and anything held) and **Away response** (what Claude does while you're away), with **I'm back** or **Continue** and **Open panel** / **Close panel** at the right. Click a title and its options open beneath it, one at a time, in lined-up rows with no frame: Presence has 15 min, 30 min, 1 hr, 2 hr or No timer (or, while you're away, your return time and **+15 min**) and what's waiting; Away response has the profiles and **Edit away responses…**.
-- **Side panel:** a **Presence** tab with every control laid out, and an **Away responses** tab with the settings and what they mean. In the desktop app it opens by itself beside the chat: at the start of a chat when the window is wide enough, and otherwise when you send a message. Close it and it stays closed in that chat until you click **Open panel** in the label (or type `/presence`). While Presence is on screen, the same button reads **Close panel** and closes the Presence pane only, so it leaves the side panel; the app's other panes are untouched. If Presence is behind another tab or the side panel is put away, the button reads **Open panel** and brings it back. Where an app doesn't draw the label, the panel opens instead. `/presence debug` reports what's drawn where.
-- **Terminal:** no row or panel. Use `/away 30m` (or `1h`, `1h30m`, or nothing for no timer), `/back`, `/presence` for a picker, and `/presence status`. While you're away, the line under the prompt says so.
+- **Side panel:** a **Presence** tab with every control laid out, and an **Away responses** tab with the settings and what they mean. It opens only when you ask: **Open panel** in the label, `/presence` (or `/presence open`), or **Edit away responses…**. Nothing opens it when a chat starts. While Presence is on screen, the same button reads **Close panel** and closes the Presence pane only, so it leaves the side panel; the app's other panes are untouched. If Presence is behind another tab or the side panel is put away, the button reads **Open panel** and brings it back. `/presence debug` reports what's drawn where.
+- **Terminal** (any terminal: Windows Terminal, PowerShell, macOS Terminal, iTerm2, Linux terminals, VS Code's or JetBrains' terminal, tmux, over SSH): `/away 30m` (or `1h`, `1h30m`, or nothing for no timer), `/back`, `/presence` for a quick picker, and `/presence status`. While you're away, or while requests wait, one line above the prompt says so, with **I'm back** and **+15 min** (or **Continue** and **Clear**). Click them, or press ctrl+x tab and then b, e, c or x. The rest of the time the terminal shows nothing extra. `/presence open` opens the full panel (keys: 1-4 step away, n no timer, b back, e +15 min, c continue, x clear; Escape closes it), and `/presence settings` opens its Away responses tab.
 - **Your phone:** open a chat through Remote Control in the Claude app and the same row is there. `/back`, `/away 20m` and `/presence` (a picker) work from the phone too. Remote Control has to be on for the chat: Settings → Code → Connect new sessions to Remote Control, or the chat's own Remote Control switch.
 
 ## While you're away
@@ -30,6 +30,12 @@ What Claude does while you're away is up to you. Pick a profile for the current 
 From the terminal or a phone: `/presence response` shows it; `/presence response use Pause`, `/presence response chat <text>`, `/presence response clear`, `/presence response edit <profile>: <text>`, `/presence response delete <profile>`.
 
 Status is per machine: every running chat on this computer shares it (kept in `~/.claude/presence/shared.json`), and idle chats are left alone until they run again.
+
+## Light by design
+
+- Nothing is added to a chat's start: the commands and the queue tool are registered once the chat is up.
+- In the background each chat does one thing: every 3 seconds it checks whether the shared file changed, and reads it only when it did. The countdown redraws once a minute.
+- No side panel opens unless you ask for it, and the terminal shows a line only while you're away or something is waiting.
 
 ## Installing
 
