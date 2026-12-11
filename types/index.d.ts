@@ -30,6 +30,8 @@ export type HeldRequest = {
   tool: string
   summary: string
   at: number
+  /** How many times the same request was held; absent for once. */
+  count?: number
 }
 
 /** What Claude was last told in this chat about the person's presence, and how to act on it. */
@@ -67,6 +69,8 @@ declare module 'claude-code' {
       isPanelOpen: boolean
       /** The response profiles, as the shared board last had them, by name. */
       profiles: Shaped<Record<string, string>>
+      /** The profile this chat's project uses by default; empty for none. */
+      projectProfile: string
       /** The profile this chat follows; empty for the default one. */
       chatProfile: string
       /** A response for this chat alone, over any profile; empty for none. */

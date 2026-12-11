@@ -1,7 +1,57 @@
 {
   "name": "presence",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Tell Claude whether you're at your device. While you're away, permission prompts and questions are held instead of left waiting, and every running chat on this machine follows the same status.",
   "license": "LicenseRef-Proprietary",
-  "types": "./types/index.d.ts"
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "auto_away_minutes": {
+      "type": "number",
+      "title": "Auto-away after (minutes)",
+      "description": "When a permission prompt or question waits this long with no answer, you're marked away and Claude carries on with your away response. 0 turns it off.",
+      "default": 10,
+      "min": 0,
+      "max": 240
+    },
+    "auto_back_minutes": {
+      "type": "number",
+      "title": "Back when I type after (minutes)",
+      "description": "Typing a message at least this long after stepping away marks you back. 0 turns it off.",
+      "default": 3,
+      "min": 0,
+      "max": 240
+    },
+    "working_hours": {
+      "type": "string",
+      "title": "Working hours",
+      "description": "Away outside these hours, for example Mon-Fri 9:00-18:00 or 9am-5:30pm. Leave empty to turn it off.",
+      "default": ""
+    },
+    "notifications": {
+      "type": "boolean",
+      "title": "Notifications",
+      "description": "Notify you when a request is held, a chat waits on you, or your away time ends.",
+      "default": true
+    },
+    "notify_when_finished": {
+      "type": "boolean",
+      "title": "Notify when a chat finishes while I'm away",
+      "description": "One notification with a one-line summary when a chat completes its work while you're away.",
+      "default": true
+    },
+    "away_action_limit": {
+      "type": "number",
+      "title": "Away budget (actions)",
+      "description": "Stop a chat after this many actions (tool calls) while you're away, to cap usage. 0 means no limit.",
+      "default": 0,
+      "min": 0,
+      "max": 10000
+    },
+    "terminal_line": {
+      "type": "boolean",
+      "title": "Terminal status line",
+      "description": "In a terminal, show one line above the prompt while you're away or requests wait.",
+      "default": true
+    }
+  }
 }

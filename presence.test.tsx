@@ -2,6 +2,7 @@ import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 
 import { parseDuration } from './hooks/core'
+import { lastBoundary, nextStart, parseHours } from './hooks/schedule'
 
 const MINUTE = 60_000
 const T0 = Date.UTC(2026, 11, 10, 20, 0)
@@ -30,6 +31,10 @@ type World = {
   isOpen: boolean
   isShown: boolean
   files: Map<string, { text: string; version: number }>
+  /** Turns the plugin ended, by id. */
+  aborted: string[]
+  /** Notifications the plugin sent, by text. */
+  notes: string[]
 }
 
 const BOARD = 'C:\\Users\\tester\\.claude\\presence\\shared.json'
@@ -37,9 +42,19 @@ const BOARD = 'C:\\Users\\tester\\.claude\\presence\\shared.json'
 /** Nothing sits beneath the plugin in a test: these hooks stand for the engine. */
 type Surface = (typeof SURFACES)[number]
 
-const engine = (on: On, surface: Surface = 'desktop') => {
-  const world: World = { submitted: [], contexts: [], reads: 0, opened: [], isOpen: false, isShown: true, files: new Map() }
-  const clock = mock.clock(on, { now: T0 })
+const engine = (on: On, surface: Surface = 'desktop', now = T0) => {
+  const world: World = {
+    submitted: [],
+    contexts: [],
+    reads: 0,
+    opened: [],
+    isOpen: false,
+    isShown: true,
+    files: new Map(),
+    aborted: [],
+    notes: [],
+  }
+  const clock = mock.clock(on, { now })
   mock.env(on, { USERPROFILE: 'C:/Users/tester' })
   let versions = 0
   on('fs.stat', (_, e) => {
@@ -96,10 +111,24 @@ const engine = (on: On, surface: Surface = 'desktop') => {
     value: world.isOpen ? [{ id: 'presence', title: 'Presence', isShown: world.isShown, isFocused: false, isPlaced: true }] : [],
   }))
   on('ui.toast', () => ({ value: undefined }))
-  on('ui.notify', () => ({ value: { isSent: true, channel: 'terminal_bell' } }))
+  on('ui.notify', (_, e) => {
+    world.notes.push(e.text)
+
+    return { value: { isSent: true, channel: 'terminal_bell' } }
+  })
+  on('ui.key', () => ({}))
   // The permission dialog's own answer when no hook decides: none.
   on('classic.PermissionRequest', () => ({}))
+  // The engine's own verdict on a call: allowed.
+  on('tool.check', () => ({ decision: 'allow' }))
   on('session.state', (_, e) => ({ status: e.status }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('turn.abort', (_, e) => {
+    world.aborted.push(e.turnId)
+
+    return { value: undefined }
+  })
   on('prompt.submit', (_, e) => {
     world.submitted.push(e.text)
     world.contexts.push([...(e.context ?? [])])
@@ -194,9 +223,9 @@ test('the panel steps away from its own buttons', async ($, on) => {
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /Step away for/ })).toBeDefined()
   await ui.press({ key: 'away-15' })
-  expect((await ui.find({ type: 'Text', text: /left/ }))?.text).toContain('15 min left')
+  expect((await ui.find({ type: 'Text', text: /left/, in: 'pane-countdown' }))?.text).toContain('15:00 left')
   await ui.press({ key: 'extend' })
-  expect((await ui.find({ type: 'Text', text: /left/ }))?.text).toContain('30 min left')
+  expect((await ui.find({ type: 'Text', text: /left/, in: 'pane-countdown' }))?.text).toContain('30:00 left')
   await ui.press({ key: 'back' })
   expect(await ui.find({ type: 'Text', text: /At this device/ })).toBeDefined()
   await ui.unmount()
@@ -222,7 +251,10 @@ test('the panel draws on every surface, here and away, docked and as a widget', 
       surface: 'desktop',
       props: { ...PANE.props, placement: 'widget', anchoredEdges: ['bottom', 'right'] },
     })
-    const glance = await widget.find({ type: 'Text', text: status === 'here' ? /At this device/ : /Away/ })
+    const glance =
+      status === 'here'
+        ? await widget.find({ type: 'Text', text: /At this device/ })
+        : await widget.find({ type: 'Text', text: /Away/, in: 'pane-countdown' })
     expect(glance).toBeDefined()
     await widget.unmount()
   }
@@ -238,7 +270,11 @@ test('in a terminal: commands, a one-line label while away, and the panel on req
   expect(await band.find({ key: 'band-back' })).toBeUndefined()
 
   await $.command.run({ command: 'presence', args: 'away 20m' })
-  expect(await band.find({ type: 'Text', text: /Presence: Away · 20 min left/ })).toBeDefined()
+  expect(await band.find({ type: 'Text', text: /^Presence: Away$/ })).toBeDefined()
+  // The terminal ticks the countdown itself, second by second.
+  expect(await band.find({ type: 'Text', text: /20:00 left/, in: 'terminal-countdown' })).toBeDefined()
+  await band.advance(1_000)
+  expect(await band.find({ type: 'Text', text: /19:59 left/, in: 'terminal-countdown' })).toBeDefined()
   expect((await band.find({ key: 'band-back' }))?.props.hotkey).toBe('b')
   expect((await band.find({ key: 'band-extend' }))?.props.hotkey).toBe('e')
   await band.press({ key: 'band-back' })
@@ -589,3 +625,182 @@ test('the label draws its fullest state on every app: away, a timer, several hel
   expect(await band.find({ key: 'band-away-30' })).toBeDefined()
   await band.unmount()
 })
+
+test('the desktop label ticks its countdown every second; a phone shows minutes', async ($, on) => {
+  engine(on)
+  await start($)
+  await $.command.run({ command: 'away', args: '30m' })
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await band.find({ type: 'Text', text: /30:00 left/, in: 'band-countdown' })).toBeDefined()
+  await band.advance(1_000)
+  expect(await band.find({ type: 'Text', text: /29:59 left/, in: 'band-countdown' })).toBeDefined()
+  await band.advance(60_000)
+  expect(await band.find({ type: 'Text', text: /28:59 left/, in: 'band-countdown' })).toBeDefined()
+  // Both halves of the title still open the Presence section.
+  await band.press({ key: 'band-header-tail' })
+  expect(await band.find({ key: 'band-extend' })).toBeDefined()
+  await band.unmount()
+
+  const phone = await $.ui.mount({ ...BAND, surface: 'mobile' })
+  expect(await titleOf(phone)).toContain('Away · 30 min left')
+  await phone.unmount()
+})
+
+test('a prompt left unanswered marks the person away, and Claude carries on', async ($, on) => {
+  const { clock, world } = engine(on)
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Publish the package.' } as never)
+  await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'npm publish' } })
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' } as never)
+  await clock.advance(9 * MINUTE)
+  expect(world.aborted).toEqual([])
+
+  await clock.advance(MINUTE + 1_000)
+  expect(world.aborted).toEqual(['turn-1'])
+  expect(world.submitted.at(-1)).toContain("didn't answer for 10 min")
+  expect(world.notes.some(note => note.includes('marked you away'))).toBe(true)
+  const status = await $.command.run({ command: 'presence', args: 'status' })
+  expect(status.text).toContain('marked away')
+  expect(status.text).toContain('npm publish')
+})
+
+test('an answered prompt never marks anyone away', async ($, on) => {
+  const { clock, world } = engine(on)
+  await start($)
+  await $.turn.start({ turnId: 'turn-1', text: 'Publish the package.' } as never)
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' } as never)
+  await clock.advance(5 * MINUTE)
+  await $.session.state({ status: 'busy' } as never)
+  await clock.advance(20 * MINUTE)
+  expect(world.aborted).toEqual([])
+  expect((await $.command.run({ command: 'presence', args: 'status' })).text).toContain('marked at this device')
+})
+
+test('stepping away with a prompt on screen holds it, and Claude carries on', async ($, on) => {
+  const { clock, world } = engine(on)
+  await start($)
+  await $.turn.start({ turnId: 'turn-2', text: 'Clean up.' } as never)
+  await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'rm -rf dist' } })
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' } as never)
+  await $.command.run({ command: 'away', args: '30m' })
+  await clock.advance(1_000)
+  expect(world.aborted).toEqual(['turn-2'])
+  expect(world.submitted.at(-1)).toContain('stepped away while this was waiting')
+  expect((await $.command.run({ command: 'presence', args: 'status' })).text).toContain('rm -rf dist')
+})
+
+test('a chat that finishes while the person is away sends one notification', async ($, on) => {
+  const { world } = engine(on)
+  await start($)
+  await $.command.run({ command: 'away', args: '' })
+  await $.turn.start({ turnId: 'turn-3', text: 'Fix the tests.' } as never)
+  await $.turn.complete({
+    turnId: 'turn-3',
+    answer: '## Done\nAll 42 tests pass now.',
+    reason: 'answer',
+    durationMs: 5,
+    isAborted: false,
+  } as never)
+  expect(world.notes.at(-1)).toContain('finished while you were away: Done')
+})
+
+test('the same request held twice is listed once, counted', async ($, on) => {
+  engine(on)
+  await start($)
+  await $.command.run({ command: 'away', args: '' })
+  for (let time = 0; time < 2; time += 1) {
+    await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'npm test' } })
+  }
+  const status = await $.command.run({ command: 'presence', args: 'status' })
+  expect(status.text).toContain('npm test ×2')
+  expect(status.text?.match(/npm test/g)).toHaveLength(1)
+})
+
+test('the away budget stops a chat after its actions', { options: { away_action_limit: 2 } }, async ($, on) => {
+  const { world } = engine(on)
+  await start($)
+  await $.command.run({ command: 'away', args: '' })
+  const verdicts = []
+  for (const file of ['a.ts', 'b.ts', 'c.ts']) {
+    verdicts.push(await $.tool.check({ tool: 'Read', input: { file_path: file } } as never))
+  }
+  expect(verdicts.map(verdict => verdict.decision)).toEqual(['allow', 'allow', 'deny'])
+  expect(JSON.stringify(verdicts[2])).toContain('away budget is used up')
+  expect(world.notes.some(note => note.includes('away budget of 2 actions'))).toBe(true)
+  // The queue stays open, so what is left still reaches the person.
+  const queued = await $.tool.check({ tool: 'mcp__presence__queue_for_user', input: {} } as never)
+  expect(queued.decision).toBe('allow')
+})
+
+test('a project default response applies to every chat in the folder', async ($, on) => {
+  const { world } = engine(on)
+  await start($)
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.press({ key: 'tab-responses' })
+  await pane.press({ key: 'profile-project-Plan only' })
+  expect(await pane.find({ type: 'Text', text: /In use in this chat: Plan only \(project\)/ })).toBeDefined()
+  expect(world.files.get(BOARD)?.text ?? '').toContain('"c:/work/demo": "Plan only"')
+  // This chat's own pick still comes first.
+  await pane.press({ key: 'profile-use-Pause' })
+  expect(await pane.find({ type: 'Text', text: /In use in this chat: Pause$/ })).toBeDefined()
+  await pane.unmount()
+
+  const cleared = await $.command.run({ command: 'presence', args: 'response project clear' })
+  expect(cleared.text).toContain('no default profile')
+})
+
+test('working hours read as typed, and their boundaries fall where expected', () => {
+  const hours = parseHours('Mon-Fri 9:00-18:00')
+  expect(hours?.start).toBe(540)
+  expect(hours?.end).toBe(1080)
+  expect(parseHours('9am-5:30pm')?.end).toBe(1050)
+  expect(parseHours('soon')).toBeUndefined()
+  expect(parseHours('')).toBeUndefined()
+  if (hours === undefined) {
+    return
+  }
+  // Thursday 10 December 2026, 8 PM local: the day's end has passed, and Friday 9 AM is next.
+  const thursdayEvening = new Date(2026, 11, 10, 20, 0).getTime()
+  expect(lastBoundary(hours, thursdayEvening)).toEqual({ at: new Date(2026, 11, 10, 18, 0).getTime(), kind: 'end' })
+  expect(nextStart(hours, thursdayEvening)).toBe(new Date(2026, 11, 11, 9, 0).getTime())
+  // On a Saturday the next start is Monday's.
+  expect(nextStart(hours, new Date(2026, 11, 12, 12, 0).getTime())).toBe(new Date(2026, 11, 14, 9, 0).getTime())
+  // A night shift ends the next morning.
+  const night = parseHours('Sun-Thu 22:00-06:00')
+  expect(night === undefined ? undefined : lastBoundary(night, new Date(2026, 11, 11, 7, 0).getTime())).toEqual({
+    at: new Date(2026, 11, 11, 6, 0).getTime(),
+    kind: 'end',
+  })
+})
+
+test(
+  'outside working hours the person is marked away until the next start',
+  { options: { working_hours: 'Mon-Fri 9:00-18:00' } },
+  async ($, on) => {
+    const { clock } = engine(on, 'desktop', new Date(2026, 11, 10, 20, 0).getTime())
+    await start($)
+    await clock.advance(3_100)
+    const away = await $.command.run({ command: 'presence', args: 'status' })
+    expect(away.text).toContain('marked away until about')
+
+    // Marking back in the evening holds: that boundary has been applied.
+    await $.command.run({ command: 'back', args: '' })
+    await clock.advance(9_000)
+    expect((await $.command.run({ command: 'presence', args: 'status' })).text).toContain('marked at this device')
+  },
+)
+
+test(
+  'settings turn the terminal line and notifications off',
+  { options: { terminal_line: false, notifications: false } },
+  async ($, on) => {
+    const { world } = engine(on, 'terminal')
+    await start($, 'terminal')
+    await $.command.run({ command: 'away', args: '20m' })
+    const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    expect(await band.find({ key: 'band-back' })).toBeUndefined()
+    await band.unmount()
+    await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'ls' } })
+    expect(world.notes).toEqual([])
+  },
+)

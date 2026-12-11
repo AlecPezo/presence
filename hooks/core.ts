@@ -74,31 +74,86 @@ export const STARTER_PROFILES: Readonly<Record<string, string>> = {
     'Keep working at full speed. Decide anything reversible yourself and keep a list of the choices you made. Only queue what truly needs my approval.',
 }
 
-/** The away response a chat follows: which profile (or `This chat`) and its text. */
-export type Response = { name: string; text: string }
+/**
+ * The away response a chat follows: which profile (or `This chat`), its text,
+ * and where the choice came from.
+ */
+export type Response = { name: string; text: string; from: 'chat' | 'profile' | 'project' | 'default' }
 
-/** This chat's own response, else its chosen profile, else Default. */
+/** This chat's own response, else its chosen profile, else this project's default, else Default. */
 export const responseFor = (
   profiles: Readonly<Record<string, string>>,
   chatProfile: string,
   chatResponse: string,
+  projectProfile = '',
 ): Response => {
   if (chatResponse.trim() !== '') {
-    return { name: 'This chat', text: chatResponse.trim() }
+    return { name: 'This chat', text: chatResponse.trim(), from: 'chat' }
   }
-  const name = chatProfile !== '' && profiles[chatProfile] !== undefined ? chatProfile : DEFAULT_PROFILE
+  const fallback = STARTER_PROFILES[DEFAULT_PROFILE] ?? ''
+  if (chatProfile !== '' && profiles[chatProfile] !== undefined) {
+    return { name: chatProfile, text: profiles[chatProfile] ?? fallback, from: 'profile' }
+  }
+  if (projectProfile !== '' && profiles[projectProfile] !== undefined) {
+    return { name: projectProfile, text: profiles[projectProfile] ?? fallback, from: 'project' }
+  }
 
-  return { name, text: profiles[name] ?? STARTER_PROFILES[DEFAULT_PROFILE] ?? '' }
+  return { name: DEFAULT_PROFILE, text: profiles[DEFAULT_PROFILE] ?? fallback, from: 'default' }
 }
 
-/** What the shared file holds: the presence, each running chat's held count, and the response profiles. */
+/**
+ * What the shared file holds: the presence, each running chat's held count,
+ * the response profiles, each project's default profile, and the last
+ * working-hours boundary any chat applied.
+ */
 export type Board = {
   presence: Presence
   held: Record<string, HeldRecord>
   profiles: Record<string, string>
+  projectProfiles: Record<string, string>
+  scheduleMark: number
 }
 
-export const emptyBoard = (): Board => ({ presence: DEFAULT_PRESENCE, held: {}, profiles: { ...STARTER_PROFILES } })
+export const emptyBoard = (): Board => ({
+  presence: DEFAULT_PRESENCE,
+  held: {},
+  profiles: { ...STARTER_PROFILES },
+  projectProfiles: {},
+  scheduleMark: 0,
+})
+
+/** The key a project's default profile is kept under: its folder, spelled one way. */
+export const projectKey = (cwd: string): string => cwd.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+
+const asProjectProfiles = (value: unknown): Record<string, string> => {
+  const chosen: Record<string, string> = {}
+  if (typeof value === 'object' && value !== null) {
+    for (const [key, name] of Object.entries(value)) {
+      if (typeof name === 'string' && name.trim() !== '') {
+        chosen[key] = name
+      }
+    }
+  }
+
+  return chosen
+}
+
+/**
+ * Adds a held item to a chat's list. The same request held again (the same
+ * kind and summary) is counted on the one entry, moved to the end, not repeated.
+ */
+export const addHeld = (list: readonly HeldRequest[], item: HeldRequest, max: number): HeldRequest[] => {
+  const same = list.find(one => one.kind === item.kind && one.summary === item.summary)
+  if (same === undefined) {
+    return [...list, item].slice(-max)
+  }
+  const merged: HeldRequest = { ...same, at: item.at, count: (same.count ?? 1) + 1 }
+
+  return [...list.filter(one => one !== same), merged].slice(-max)
+}
+
+/** ` ×3` for a request held three times; nothing for one. */
+export const timesNote = (item: HeldRequest): string => ((item.count ?? 1) > 1 ? ` ×${item.count ?? 1}` : '')
 
 const asProfiles = (value: unknown): Record<string, string> => {
   const profiles: Record<string, string> = {}
@@ -134,12 +189,18 @@ export const asBoard = (value: unknown): Board => {
     }
   }
 
-  return { presence: asPresence(stored.presence), held, profiles: asProfiles(stored.profiles) }
+  return {
+    presence: asPresence(stored.presence),
+    held,
+    profiles: asProfiles(stored.profiles),
+    projectProfiles: asProjectProfiles(stored.projectProfiles),
+    scheduleMark: isFiniteNumber(stored.scheduleMark) ? stored.scheduleMark : 0,
+  }
 }
 
-/** `Name: text` as a profile; undefined when there is no name or no text. */
-export const parseProfile = (typed: string): Response | undefined => {
-  const at = typed.indexOf(':')
+/** `Name: text` as a profile (a full-width `：` too); undefined when there is no name or no text. */
+export const parseProfile = (typed: string): { name: string; text: string } | undefined => {
+  const at = typed.search(/[:：]/)
   if (at < 1) {
     return undefined
   }
@@ -220,7 +281,7 @@ export const kindLabel = (kind: HeldKind): string =>
 export const resumeText = (held: readonly HeldRequest[]): string => {
   const list = held
     .slice(-12)
-    .map(item => `- ${kindLabel(item.kind)}: ${item.summary}`)
+    .map(item => `- ${kindLabel(item.kind)}: ${item.summary}${timesNote(item)}`)
     .join('\n')
 
   return `I'm back at my device. Here is what was waiting for me:\n${list}\nPresent these as one short list I can answer at once, ask again for anything that was held, then carry on.`
@@ -321,8 +382,8 @@ export const noteFor = (told: Told, p: Presence, now: number, response: Response
     return undefined
   }
 
-  return p.by === 'timer'
-    ? `[Presence] The user's away timer has ended, so they are probably back at their device (not confirmed). Permission prompts and questions will be shown to them again. ${RETURN_ASK}`
+  return p.by === 'timer' || p.by === 'hours'
+    ? `[Presence] The user's away time has ended, so they are probably back at their device (not confirmed). Permission prompts and questions will be shown to them again. ${RETURN_ASK}`
     : `[Presence] The user is back at their device and can answer permission prompts and questions again. ${RETURN_ASK}`
 }
 
@@ -343,5 +404,5 @@ export const holdReason = (kind: HeldKind, p: Presence, now: number): string => 
 export const heldLines = (held: readonly HeldRequest[]): string =>
   held
     .slice(-8)
-    .map(item => `  • ${kindLabel(item.kind)}: ${item.summary} (${formatClock(item.at)})`)
+    .map(item => `  • ${kindLabel(item.kind)}: ${item.summary}${timesNote(item)} (${formatClock(item.at)})`)
     .join('\n')
