@@ -61,9 +61,7 @@ export const DEFAULT_PROFILE = 'Default'
 /** The profiles a new board starts with; the person edits, adds and removes them. */
 export const STARTER_PROFILES: Readonly<Record<string, string>> = {
   [DEFAULT_PROFILE]:
-    "Keep going with everything that doesn't need me. Make reasonable, reversible choices where you can and note each one. " +
-    "Don't start anything destructive or hard to undo (deleting data, force-pushing, deploying, spending money). " +
-    "Queue each question, decision or approval for me with queue_for_user, and end your turn with a short summary of what's waiting.",
+    "Keep working on what doesn't need me, making safe, reversible choices. Nothing destructive. Queue anything for me with queue_for_user.",
   Pause:
     'Finish the step you are on, leave the work in a clean state, queue anything still open with queue_for_user, and stop until I am back.',
   'Plan only':
@@ -164,6 +162,10 @@ const asProfiles = (value: unknown): Record<string, string> => {
   }
   if (Object.keys(profiles).length === 0) {
     return { ...STARTER_PROFILES }
+  }
+  // The earlier, longer Default, never edited, becomes the current one.
+  if (profiles[DEFAULT_PROFILE]?.startsWith("Keep going with everything that doesn't need me. Make reasonable, reversible")) {
+    profiles[DEFAULT_PROFILE] = STARTER_PROFILES[DEFAULT_PROFILE] ?? ''
   }
   if (profiles[DEFAULT_PROFILE] === undefined) {
     profiles[DEFAULT_PROFILE] = STARTER_PROFILES[DEFAULT_PROFILE] ?? ''

@@ -564,7 +564,7 @@ test('the label opens one section at a time: presence or away response', async (
     expect(await band.find({ key: 'band-away-30' })).toBeUndefined()
     expect(await band.find({ key: 'band-profile-Pause' })).toBeDefined()
     // The descriptions live in the side panel now, not the label.
-    expect(await band.find({ type: 'Text', text: /Keep going with everything/ })).toBeUndefined()
+    expect(await band.find({ type: 'Text', text: /Keep working on what doesn't need me/ })).toBeUndefined()
 
     await band.press({ key: 'band-responses' })
     expect(await band.find({ key: 'band-profile-Pause' })).toBeUndefined()
@@ -588,15 +588,15 @@ test('the side panel has an Away responses tab with the settings and description
   const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await pane.find({ key: 'tab-presence' })).toBeDefined()
   await pane.press({ key: 'tab-responses' })
-  expect(await pane.find({ type: 'Text', text: /How Claude acts while you're away/ })).toBeDefined()
-  expect(await pane.find({ type: 'Text', text: /Keep going with everything/ })).toBeDefined()
-  expect(await pane.find({ type: 'Text', text: /In use in this chat: Default/ })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /How Claude acts while you're away/ })).toBeUndefined()
+  expect(await pane.find({ type: 'Text', text: /Keep working on what doesn't need me/ })).toBeDefined()
+  expect(await pane.find({ key: 'profile-use-Default' })).toBeUndefined()
 
   await pane.press({ key: 'profile-use-Pause' })
-  expect(await pane.find({ type: 'Text', text: /In use in this chat: Pause/ })).toBeDefined()
+  expect(await pane.find({ key: 'profile-use-Pause' })).toBeUndefined()
 
   await pane.input({ key: 'chat-response', text: 'Write docs only.' })
-  expect(await pane.find({ type: 'Text', text: /In use in this chat: This chat/ })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: /chosen, under this chat's own text/ })).toBeDefined()
 
   await pane.input({ key: 'edit-profile', text: 'Night: Run the long test suite.' })
   expect(world.files.get(BOARD)?.text ?? '').toContain('Run the long test suite.')
@@ -756,11 +756,11 @@ test('a project default response applies to every chat in the folder', async ($,
   const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await pane.press({ key: 'tab-responses' })
   await pane.press({ key: 'profile-project-Plan only' })
-  expect(await pane.find({ type: 'Text', text: /In use in this chat: Plan only \(project\)/ })).toBeDefined()
+  expect(await pane.find({ key: 'profile-use-Plan only' })).toBeUndefined()
   expect(world.files.get(BOARD)?.text ?? '').toContain('"c:/work/demo": "Plan only"')
   // This chat's own pick still comes first.
   await pane.press({ key: 'profile-use-Pause' })
-  expect(await pane.find({ type: 'Text', text: /In use in this chat: Pause$/ })).toBeDefined()
+  expect(await pane.find({ key: 'profile-use-Pause' })).toBeUndefined()
   await pane.unmount()
 
   const cleared = await $.command.run({ command: 'presence', args: 'response project clear' })

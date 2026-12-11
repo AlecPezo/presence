@@ -1,6 +1,6 @@
 {
   "name": "presence",
-  "version": "0.8.3",
+  "version": "0.8.4",
   "description": "Tell Claude when you're away from your device. Permission prompts and questions are held instead of left waiting, Claude keeps working on everything else by an away response you choose, and every running chat on this machine shares one status. Works in the desktop app, the terminal, VS Code and on your phone, with a live countdown, auto-away, working hours, an away budget and one-key /afk.",
   "author": {
     "name": "Alder Finch"

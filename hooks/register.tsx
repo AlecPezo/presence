@@ -718,22 +718,6 @@ const responsesTab = async ($: Dollar, e: ResolveInput<'Pane'>) => {
 
   return (
     <Box flexDirection="column" gap={1}>
-      <Box flexDirection="column">
-        <Text weight="semibold">How Claude acts while you're away</Text>
-        <Text dimColor>
-          When you mark yourself away, every running chat is told you're away and when you expect to be back.
-          Anything that needs you (a permission prompt, a question, a plan to approve) is held instead of
-          shown, and Claude follows the away response below. What it can't settle alone it queues for you;
-          when you're back, each chat lists what's waiting so you can answer it at once.
-        </Text>
-      </Box>
-      <Box flexDirection="column">
-        <Text weight="semibold">{`In use in this chat: ${responseLabel(response)}`}</Text>
-        <Text dimColor>
-          This chat's own response comes first, then the profile this chat uses, then this project's default,
-          then Default. Profiles are shared by every chat on this machine.
-        </Text>
-      </Box>
       {names.map(name => (
         <Box key={`profile-${name}`} flexDirection="column">
           <Box flexDirection="row" flexWrap="wrap" gap={1}>
