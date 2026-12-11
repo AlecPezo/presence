@@ -791,7 +791,7 @@ const responsesTab = async ($: Dollar, e: ResolveInput<'Pane'>) => {
  * buttons take a key once the band has the focus (ctrl+x tab, or a click):
  * a, b, e, c, x.
  */
-const terminalLabel = async ($: Dollar, e: ResolveInput<'AbovePrompt'>) => {
+const terminalLabel = async ($: Dollar, e: ResolveInput<'AbovePrompt'>, columns: number) => {
   if (!settings.terminalLine) {
     return undefined
   }
@@ -814,7 +814,7 @@ const terminalLabel = async ($: Dollar, e: ResolveInput<'AbovePrompt'>) => {
   )
   const names = [DEFAULT_PROFILE, ...Object.keys(profiles).filter(name => name !== DEFAULT_PROFILE)]
   // One line: the profiles as buttons where they fit, else the one in use.
-  const isWide = isQuiet && e.props.bodyColumns >= 110
+  const isWide = isQuiet && columns >= 110
 
   return (
     <Box flexDirection="row" flexWrap="nowrap" alignItems="center" columnGap={1}>
@@ -1685,7 +1685,7 @@ export const register: Register = (on, options) => {
       return next(e)
     }
     if (e.surface === 'terminal') {
-      return (await terminalLabel($, e)) ?? next(e)
+      return (await terminalLabel($, e, e.props.bodyColumns)) ?? next(e)
     }
     noteLabel(e.surface)
     const elements = $.ui.resolve(e)
