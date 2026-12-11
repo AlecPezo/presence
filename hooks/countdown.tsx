@@ -15,10 +15,12 @@ type CountdownProps = {
   until: number
   /** The plugin's clock when it drew this. */
   now: number
-  /** Text before and after the time: `Away · ` and ` left`, in the person's language. */
+  /** Text before and after the time, such as ` · ` and ` left`. */
   prefix: string
   suffix: string
   bold: boolean
+  /** Shown once the time has run out: the person is still away. */
+  ended: string
 }
 
 type CountdownState = { base: number; at: number; ticks: number }
@@ -52,7 +54,8 @@ const Countdown: ClientModule<CountdownProps, CountdownState> = (props, surface)
   }
   // The wall clock where it moves; the frame count where it does not (a test).
   const passed = Math.max(state.ticks * 1000, Date.now() - state.at)
-  const text = `${props.prefix}${clock(props.until - state.base - passed)}${props.suffix}`
+  const left = props.until - state.base - passed
+  const text = left <= 0 ? props.ended : `${props.prefix}${clock(left)}${props.suffix}`
 
   return props.bold ? Text({ weight: 'semibold', children: text }) : Text({ children: text })
 }

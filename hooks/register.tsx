@@ -17,7 +17,9 @@ import {
   kindFor,
   kindLabel,
   noteFor,
+  MAX_AWAY_MINUTES,
   parseDuration,
+  typedMinutes,
   plural,
   projectKey,
   projectName,
@@ -85,8 +87,6 @@ const engineMode = { plugin: 'engine', key: 'mode' } as const
 type Settings = {
   /** Minutes a prompt may wait unanswered before the person is marked away; 0 never. */
   autoAwayMinutes: number
-  /** Minutes after stepping away when a typed prompt marks the person back; 0 never. */
-  autoBackMinutes: number
   /** Away outside these; undefined for none. */
   hours: Hours | undefined
   notifications: boolean
@@ -116,7 +116,6 @@ const readSettings = (options: PluginOptions): Settings => {
 
   return {
     autoAwayMinutes: number('auto_away_minutes', 10),
-    autoBackMinutes: number('auto_back_minutes', 3),
     hours: parseHours(text('working_hours', '')),
     notifications: flag('notifications', true),
     notifyFinished: flag('notify_when_finished', true),
@@ -214,41 +213,24 @@ const SHORTCUT = 'ctrl+x a'
  */
 const addShortcut = async ($: Dollar): Promise<string> => {
   const path = (await pathOfBoard($)).replace(/presence\/shared\.json$/, 'keybindings.json')
-  let file: { bindings?: unknown; [key: string]: unknown } = {
-    $schema: 'https://www.schemastore.org/claude-code-keybindings.json',
-    $docs: 'https://code.claude.com/docs/en/keybindings',
-    bindings: [],
-  }
-  const exists = await $.fs.stat(path).then(
-    () => true,
-    () => false,
-  )
-  if (exists) {
-    try {
-      const text = await $.fs.read(path)
-      file = JSON.parse(typeof text === 'string' ? text : '') as typeof file
-    } catch {
-      return `Couldn't read ${path} as JSON, so it was left alone. Add this under a "Chat" context yourself: "${SHORTCUT}": "command:afk".`
+  let file: { bindings?: { context?: string; bindings?: Record<string, unknown> }[] } = {}
+  try {
+    if (await $.fs.stat(path).then(() => true, () => false)) {
+      file = JSON.parse(String(await $.fs.read(path))) as typeof file
     }
+  } catch {
+    return `Couldn't read ${path}, so it was left alone. Add "${SHORTCUT}": "command:afk" under its "Chat" context.`
   }
-  const blocks = Array.isArray(file.bindings) ? (file.bindings as { context?: unknown; bindings?: Record<string, unknown> }[]) : []
-  let chat = blocks.find(block => block.context === 'Chat')
-  if (chat === undefined) {
-    chat = { context: 'Chat', bindings: {} }
-    blocks.push(chat)
+  const blocks = file.bindings ?? []
+  const chat = blocks.find(block => block.context === 'Chat') ?? blocks[blocks.push({ context: 'Chat' }) - 1]
+  if (chat !== undefined && chat.bindings?.[SHORTCUT] === undefined) {
+    chat.bindings = { ...chat.bindings, [SHORTCUT]: 'command:afk' }
+    await $.fs.write(path, JSON.stringify({ ...file, bindings: blocks }, null, 2))
   }
-  const current = chat.bindings ?? {}
-  if (current[SHORTCUT] === 'command:afk') {
-    return `${SHORTCUT} already switches you between away and back in Claude Code in a terminal.`
-  }
-  if (current[SHORTCUT] !== undefined) {
-    return `${SHORTCUT} is already bound to ${String(current[SHORTCUT])} in ${path}; it was left alone. Bind /afk to another key there with "command:afk".`
-  }
-  chat.bindings = { ...current, [SHORTCUT]: 'command:afk' }
-  file.bindings = blocks
-  await $.fs.write(path, `${JSON.stringify(file, null, 2)}\n`)
 
-  return `Done: ${SHORTCUT} now switches you between away and back in Claude Code in a terminal (saved in ${path}). The desktop app keeps its own shortcuts.`
+  return chat?.bindings?.[SHORTCUT] === 'command:afk'
+    ? `${SHORTCUT} now runs /afk in Claude Code in a terminal.`
+    : `${SHORTCUT} is already bound to something else in ${path}; it was left alone.`
 }
 
 type BoardRead = { board: Board; version: number | undefined }
@@ -352,21 +334,9 @@ const readShared = async ($: Dollar, at?: number, read?: BoardRead): Promise<Pre
     return seen ?? DEFAULT_PRESENCE
   }
   await adoptProfiles($, got.board)
-  const p = got.board.presence
-  if (p.status !== 'away' || p.until === null) {
-    return p
-  }
-  const now = at ?? (await $.clock.now())
-  if (p.until > now) {
-    return p
-  }
-  const back: Presence = { status: 'here', since: p.until, until: null, rev: p.rev + 1, by: 'timer' }
-  // Every chat's timer sees the end; one write wins, the rest read it.
-  if (await writeBoard($, { ...got.board, presence: back }, got.version)) {
-    return back
-  }
-
-  return (await readBoard($))?.board.presence ?? back
+  // The timer only says when the person expects to be back: they stay away
+  // until they say they're back themselves.
+  return got.board.presence
 }
 
 const changeShared = async (
@@ -597,7 +567,7 @@ const releaseWaiting = async ($: Dollar, p: Presence): Promise<void> => {
       ? `The user didn't answer for ${settings.autoAwayMinutes} min, so Presence marked them away.`
       : 'The user stepped away while this was waiting for them.'
   const text = `[Presence] ${why} What you were waiting on is held for them: ${item.summary}.\n${holdReason(kind, p, now)}`
-  // A moment later: a command's own hook (/away) holds its turn until it returns.
+  // A moment later: a command's own hook (/afk) holds its turn until it returns.
   $.clock.after(RESUME_DELAY_MS, () => {
     void $.prompt.submit({ text, wait: false }).catch(() => undefined)
   })
@@ -835,9 +805,19 @@ const terminalLabel = async ($: Dollar, e: ResolveInput<'AbovePrompt'>) => {
   const Client = 'Client' in elements ? elements.Client : undefined
   const isBusy = await read($, busyAtom)
   const now = await $.clock.now()
+  const profiles = await read($, profilesAtom)
+  const response = responseFor(
+    profiles,
+    await read($, chatProfileAtom),
+    await read($, chatResponseAtom),
+    await read($, projectProfileAtom),
+  )
+  const names = [DEFAULT_PROFILE, ...Object.keys(profiles).filter(name => name !== DEFAULT_PROFILE)]
+  // One line: the profiles as buttons where they fit, else the one in use.
+  const isWide = isQuiet && e.props.bodyColumns >= 110
 
   return (
-    <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1}>
+    <Box flexDirection="row" flexWrap="nowrap" alignItems="center" columnGap={1}>
       <Box flexDirection="row">
         <Text color={isAway ? 'warning' : 'success'}>{isAway ? '○ ' : '● '}</Text>
         <Text weight="semibold">{isAway ? 'Presence: Away' : isQuiet ? 'Presence: At this device' : 'Presence: Back'}</Text>
@@ -847,10 +827,10 @@ const terminalLabel = async ($: Dollar, e: ResolveInput<'AbovePrompt'>) => {
             <Client
               key="terminal-countdown"
               module="./countdown.tsx"
-              props={{ until: p.until, now, prefix: ' · ', suffix: ' left', bold: true }}
+              props={{ until: p.until, now, prefix: ' · ', suffix: ' left', bold: true, ended: ` · past ${formatClock(p.until)}` }}
             />
           ) : (
-            <Text weight="semibold">{` · ${formatSpan(minutesLeft(p.until, now))} left`}</Text>
+            <Text weight="semibold">{p.until <= now ? ` · past ${formatClock(p.until)}` : ` · ${formatSpan(minutesLeft(p.until, now))} left`}</Text>
           ))}
         {held.length > 0 && <Text color="warning">{` · ${held.length} held`}</Text>}
       </Box>
@@ -885,9 +865,24 @@ const terminalLabel = async ($: Dollar, e: ResolveInput<'AbovePrompt'>) => {
         {isAway
           ? '/back or /afk when you return'
           : isQuiet
-            ? '/afk or /away 30m to step away'
+            ? '/afk 2h 30m to step away'
             : '/presence status lists them'}
       </Text>
+      {isWide ? (
+        <Box flexDirection="row" alignItems="center" columnGap={1}>
+          <Text dimColor>· Response:</Text>
+          {names.map(name => (
+            <Button
+              key={`band-profile-${name}`}
+              {...(name === response.name ? {} : { plain: true as const })}
+              label={name === response.name ? `✓ ${name}` : name}
+              onPress={() => chooseProfile($, name)}
+            />
+          ))}
+        </Box>
+      ) : (
+        <Text dimColor wrap="truncate-end">{`· Response: ${responseLabel(response)}`}</Text>
+      )}
     </Box>
   )
 }
@@ -954,6 +949,18 @@ const openPane = async ($: Dollar): Promise<void> => {
   trace(`open -> ${lastOpen}`)
 }
 
+/** The away this chat last said the time was up for. */
+let timeUpFor = -1
+
+/** Once, when the expected return time passes: still away until the person says /back. */
+const tellTimeUp = async ($: Dollar, p: Presence, now: number): Promise<void> => {
+  if (p.status !== 'away' || p.until === null || now < p.until || timeUpFor === p.since) {
+    return
+  }
+  timeUpFor = p.since
+  await notify($, `Your away time has passed. You're still marked away; run /back when you return.`, 'time-up')
+}
+
 /** Redraws the countdown when the minutes it shows change: once a minute while away with a timer. */
 const showMinute = async ($: Dollar, p: Presence, now: number): Promise<void> => {
   const minute = p.status === 'away' && p.until !== null ? Math.ceil((p.until - now) / MINUTE) : -1
@@ -989,8 +996,6 @@ const applyHours = async ($: Dollar, board: Board, now: number): Promise<void> =
       } else if (until !== null && p.until !== null && p.until < until) {
         presence = { ...p, until, by: 'hours', rev: p.rev + 1 }
       }
-    } else if (p.status === 'away' && p.by === 'hours') {
-      presence = { status: 'here', since: at, until: null, by: 'hours', rev: p.rev + 1 }
     }
 
     return { ...current, presence, scheduleMark: boundary.at }
@@ -1018,6 +1023,7 @@ const poll = async ($: Dollar): Promise<void> => {
       const p = await readShared($, now, got)
       await adopt($, p, now)
       await showMinute($, p, now)
+      await tellTimeUp($, p, now)
       await refreshElsewhere($, got.board, now)
       await applyHours($, got.board, now)
     }
@@ -1042,13 +1048,7 @@ const registerCommands = async ($: Dollar): Promise<void> => {
     $.command.register({
       name: 'presence',
       description: "Set whether you're at this device; Claude holds requests while you're away",
-      argumentHint: '[away 30m | back | status | open | settings]',
-      immediate: true,
-    }),
-    $.command.register({
-      name: 'away',
-      description: 'Mark yourself away: Claude holds anything that needs you until you return',
-      argumentHint: '[15m | 1h | no timer]',
+      argumentHint: '[status | open | settings | shortcut]',
       immediate: true,
     }),
     $.command.register({
@@ -1058,7 +1058,8 @@ const registerCommands = async ($: Dollar): Promise<void> => {
     }),
     $.command.register({
       name: 'afk',
-      description: "Switch between away (no timer) and back; bind it to a key with /presence shortcut",
+      description: "Mark yourself away: /afk 2h 30m, or /afk alone for no timer (again to come back)",
+      argumentHint: '[2h 30m]',
       immediate: true,
     }),
     registerQueueTool($),
@@ -1266,7 +1267,7 @@ const debugReport = async ($: Dollar, p: Presence, now: number): Promise<string>
     `  panel: ${mine === undefined ? 'not open' : `open, ${mine.isPlaced ? 'placed' : 'waiting undrawn'}, ${mine.isShown ? 'shown' : 'not the shown pane'}`}; last open: ${lastOpen}`,
     `  held here: ${held.length}; other chats holding: ${(await read($, elsewhereAtom)).length}; Claude last told: ${(await read($, toldAtom)).status}; busy: ${isBusyNow ? 'yes' : 'no'}`,
     `  background: one check of the shared file every ${POLL_MS / 1000} s; ${poller === undefined ? 'not running' : 'running'}`,
-    `  settings: auto-away ${settings.autoAwayMinutes > 0 ? `after ${settings.autoAwayMinutes} min` : 'off'}; back when typing ${settings.autoBackMinutes > 0 ? `after ${settings.autoBackMinutes} min` : 'off'}; working hours ${settings.hours === undefined ? 'off' : 'on'}; away budget ${settings.awayActionLimit > 0 ? `${settings.awayActionLimit} actions` : 'off'}; notifications ${settings.notifications ? 'on' : 'off'}${settings.notifyFinished ? '' : ' (not when finished)'}; terminal line ${settings.terminalLine ? 'on' : 'off'}`,
+    `  settings: auto-away ${settings.autoAwayMinutes > 0 ? `after ${settings.autoAwayMinutes} min` : 'off'}; working hours ${settings.hours === undefined ? 'off' : 'on'}; away budget ${settings.awayActionLimit > 0 ? `${settings.awayActionLimit} actions` : 'off'}; notifications ${settings.notifications ? 'on' : 'off'}${settings.notifyFinished ? '' : ' (not when finished)'}; terminal line ${settings.terminalLine ? 'on' : 'off'}`,
     `  waiting on you: ${isWaiting ? 'yes' : 'no'}; turn running: ${turnId === undefined ? 'no' : 'yes'}`,
     '  recent:',
     ...traceLines.slice(-12).map(line => `    ${line}`),
@@ -1302,12 +1303,14 @@ const goAwayCommand = async ($: Dollar, args: string): Promise<CommandAnswer> =>
   const minutes = parseDuration(args)
   if (minutes === undefined) {
     return answer(
-      `Couldn't read "${args.trim()}" as a time. Try /away 30m, /away 1h30m, or /away on its own for no timer.`,
+      `Couldn't read "${args.trim()}" as a time. Try /afk 30m, /afk 2h 30m, or /afk on its own for no timer (h or hours, m or minutes; 48 hours at most).`,
     )
   }
+  const typed = typedMinutes(args)
+  const capped = typeof typed === 'number' && typed > MAX_AWAY_MINUTES ? ' (Capped at 48 hours.)' : ''
   const p = await setAway($, minutes, 'command')
 
-  return answer(awayText(p, await $.clock.now()))
+  return answer(`${awayText(p, await $.clock.now())}${capped}`)
 }
 
 const comeBackCommand = async ($: Dollar): Promise<CommandAnswer> => {
@@ -1453,7 +1456,7 @@ export const register: Register = (on, options) => {
       return next(e)
     }
     const now = await $.clock.now()
-    let p = await readShared($)
+    const p = await readShared($)
     await adopt($, p)
     // Typed at this machine: the terminal's prompt, or an app's composer (a
     // `-p` run is `sdk` too, but draws nowhere, so it never counts).
@@ -1461,11 +1464,6 @@ export const register: Register = (on, options) => {
     const isTypedHere =
       e.isMeta !== true &&
       (origin === 'composer' || (origin === 'sdk' && (await $.session.surfaces()).length > 0))
-    const backAfter = settings.autoBackMinutes * MINUTE
-    if (p.status === 'away' && isTypedHere && backAfter > 0 && now - p.since >= backAfter) {
-      p = await setHere($, 'prompt')
-      $.ui.toast("Welcome back. You were marked away, so Presence now shows you're at this device.")
-    }
     // Back and typing while things still wait: they ride along with this message.
     const extra: string[] = []
     const waiting = await read($, heldAtom)
@@ -1597,14 +1595,12 @@ export const register: Register = (on, options) => {
     return reason === undefined ? next(e) : { decision: { behavior: 'deny', message: reason } }
   }).catch(($, e, next) => next(e))
 
-  on('command.run', { command: 'away' }, ($, e) => goAwayCommand($, e.args))
-
   on('command.run', { command: 'back' }, $ => comeBackCommand($))
 
   // The toggle a key runs: Claude Code's own key bindings run it as a typed command
   // (`"ctrl+x a": "command:afk"`), since a plugin never hears a key they bind.
-  on('command.run', { command: 'afk' }, async $ =>
-    ((seen ?? (await readShared($))).status === 'away' ? comeBackCommand($) : goAwayCommand($, '')),
+  on('command.run', { command: 'afk' }, async ($, e) =>
+    e.args.trim() === '' && (seen ?? (await readShared($))).status === 'away' ? comeBackCommand($) : goAwayCommand($, e.args),
   )
 
   // The model's queue: answered here, ahead of any permission prompt, since it only records a line.
@@ -1626,12 +1622,6 @@ export const register: Register = (on, options) => {
     const word = verb.toLowerCase()
     if (word === 'response' || word === 'responses') {
       return responseCommand($, rest.join(' '))
-    }
-    if (word === 'away') {
-      return goAwayCommand($, rest.join(' '))
-    }
-    if (word === 'back' || word === 'here') {
-      return comeBackCommand($)
     }
     const now = await $.clock.now()
     const p = await readShared($)
@@ -1724,7 +1714,9 @@ export const register: Register = (on, options) => {
     const status = isAway
       ? leftMinutes === undefined
         ? 'Away'
-        : `Away · ${leftMinutes}${isNarrow ? 'm' : ' min left'}`
+        : leftMinutes === 0
+          ? `Away · past ${formatClock(p.until ?? now)}`
+          : `Away · ${leftMinutes}${isNarrow ? 'm' : ' min left'}`
       : held.length > 0
         ? 'Back'
         : isNarrow
@@ -1766,7 +1758,7 @@ export const register: Register = (on, options) => {
               <Client
                 key="band-countdown"
                 module="./countdown.tsx"
-                props={{ until: p.until, now: clockNow, prefix: ' · ', suffix: ' left', bold: true }}
+                props={{ until: p.until, now: clockNow, prefix: ' · ', suffix: ' left', bold: true, ended: ` · past ${formatClock(p.until)}` }}
               />
               <Button
                 key="band-header-tail"
@@ -1938,7 +1930,13 @@ export const register: Register = (on, options) => {
     // The plugin's own redraws stay at one a minute; the headline's countdown
     // ticks each second where the app draws it itself (desktop, terminal).
     const leftText = left === undefined ? '' : `${formatSpan(Math.max(1, Math.ceil(left / MINUTE)))} left`
-    const headline = isAway ? (left === undefined ? 'Away · no timer' : `Away · ${leftText}`) : 'At this device'
+    const headline = isAway
+      ? left === undefined
+        ? 'Away · no timer'
+        : left === 0
+          ? `Away · past ${formatClock(p.until ?? now)}`
+          : `Away · ${leftText}`
+      : 'At this device'
     const dot = <Text color={isAway ? 'warning' : 'success'}>{isAway ? '○' : '●'}</Text>
     const until = isAway ? p.until : null
     const headlineText =
@@ -1946,7 +1944,7 @@ export const register: Register = (on, options) => {
         <Client
           key="pane-countdown"
           module="./countdown.tsx"
-          props={{ until, now: await $.clock.now(), prefix: ' Away · ', suffix: ' left', bold: true }}
+          props={{ until, now: await $.clock.now(), prefix: ' Away · ', suffix: ' left', bold: true, ended: ` Away · past ${formatClock(until)}` }}
         />
       ) : (
         <Text weight="semibold">{` ${headline}`}</Text>
@@ -2113,7 +2111,7 @@ export const register: Register = (on, options) => {
         <Text dimColor>
           {isTerminal
             ? 'Keys: 1-4 step away, n no timer, b back, e +15 min, c continue, x clear. Escape closes.'
-            : 'Applies to every running chat on this machine. Also: /away, /back, /presence.'}
+            : 'Applies to every running chat on this machine. Also: /afk 2h 30m, /back, /presence.'}
         </Text>
       </Box>
     )

@@ -160,7 +160,7 @@ test('away holds a permission prompt; /back hands it back to Claude', async ($, 
   const { clock, world } = engine(on)
   await start($)
 
-  const away = await $.command.run({ command: 'away', args: '30m' })
+  const away = await $.command.run({ command: 'afk', args: '30m' })
   expect(away.text).toContain('marked away until about')
 
   const asked = await $.classic.PermissionRequest({
@@ -192,7 +192,7 @@ test('away holds a permission prompt; /back hands it back to Claude', async ($, 
 test('a held question tells Claude to go on without waiting', async ($, on) => {
   engine(on)
   await start($)
-  await $.command.run({ command: 'away', args: '' })
+  await $.command.run({ command: 'afk', args: '' })
 
   const status = await $.command.run({ command: 'presence', args: 'status' })
   expect(status.text).toContain('with no timer')
@@ -201,19 +201,35 @@ test('a held question tells Claude to go on without waiting', async ($, on) => {
   expect(JSON.stringify(asked.decision)).toContain('plan was not shown')
 })
 
-test('the timer running out marks the person back', async ($, on) => {
-  const { clock } = engine(on)
+test('the timer running out leaves the person away until /back', async ($, on) => {
+  const { clock, world } = engine(on)
   await start($)
-  await $.command.run({ command: 'away', args: '1m' })
-
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await ui.find({ type: 'Text', text: /left/ }))?.text).toContain('Away')
-  await clock.advance(MINUTE + 2_000)
-  expect(await ui.find({ type: 'Text', text: /At this device/ })).toBeDefined()
-  await ui.unmount()
-
+  await $.command.run({ command: 'afk', args: '1m' })
+  await clock.advance(MINUTE + 3_000)
+  expect((await $.command.run({ command: 'presence', args: 'status' })).text).toContain('expected to be back around')
+  expect(world.notes.some(note => note.includes('still marked away'))).toBe(true)
   const asked = await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'ls' } })
-  expect(asked.decision).toBeUndefined()
+  expect(JSON.stringify(asked.decision)).toContain('away from their device')
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /past/, in: 'pane-countdown' })).toBeDefined()
+  await ui.unmount()
+  await $.command.run({ command: 'back', args: '' })
+  expect((await $.command.run({ command: 'presence', args: 'status' })).text).toContain('marked at this device')
+})
+
+test('/afk reads times loosely, in minutes, up to 48 hours', async ($, on) => {
+  engine(on)
+  await start($)
+  expect(parseDuration('away from 2hours 30m')).toBe(150)
+  expect(parseDuration('for 1 hour')).toBe(60)
+  expect(parseDuration('90')).toBe(90)
+  expect(parseDuration('45 minutes')).toBe(45)
+  expect(parseDuration('away')).toBe(null)
+  expect(parseDuration('72h')).toBe(48 * 60)
+  const capped = await $.command.run({ command: 'afk', args: '3 days 72 hours' })
+  expect(capped.text).toContain("Couldn't read")
+  const long = await $.command.run({ command: 'afk', args: '72h' })
+  expect(long.text).toContain('Capped at 48 hours')
 })
 
 test('the panel steps away from its own buttons', async ($, on) => {
@@ -237,7 +253,7 @@ test('the panel draws on every surface, here and away, docked and as a widget', 
 
   for (const status of ['here', 'away'] as const) {
     if (status === 'away') {
-      await $.command.run({ command: 'away', args: '45m' })
+      await $.command.run({ command: 'afk', args: '45m' })
       await $.classic.PermissionRequest({ tool_name: 'Edit', tool_input: { file_path: 'C:\\work\\demo\\app.ts' } })
     }
     for (const surface of SURFACES) {
@@ -271,7 +287,7 @@ test('in a terminal: commands, a one-line label while away, and the panel on req
   expect(await band.find({ type: 'Text', text: /^Presence: At this device$/ })).toBeDefined()
   expect((await band.find({ key: 'band-step-away' }))?.props.hotkey).toBe('a')
 
-  await $.command.run({ command: 'presence', args: 'away 20m' })
+  await $.command.run({ command: 'afk', args: '20m' })
   expect(await band.find({ type: 'Text', text: /^Presence: Away$/ })).toBeDefined()
   // The terminal ticks the countdown itself, second by second.
   expect(await band.find({ type: 'Text', text: /20:00 left/, in: 'terminal-countdown' })).toBeDefined()
@@ -302,7 +318,7 @@ test('in a terminal: commands, a one-line label while away, and the panel on req
 test('the shared file is read whole only when another chat changed it', async ($, on) => {
   const { clock, world } = engine(on)
   await start($)
-  await $.command.run({ command: 'away', args: '30m' })
+  await $.command.run({ command: 'afk', args: '30m' })
   await clock.advance(3_000)
   const before = world.reads
   // Ten checks with no change: a stat each, no read.
@@ -322,7 +338,7 @@ test('the shared file is read whole only when another chat changed it', async ($
 test('an idle chat learns of the away with its next prompt, once', async ($, on) => {
   const { world } = engine(on)
   await start($)
-  await $.command.run({ command: 'away', args: '30m' })
+  await $.command.run({ command: 'afk', args: '30m' })
 
   await $.prompt.submit({ text: 'Refactor the parser.' })
   expect(world.contexts.at(-1)?.join('\n')).toContain('stepped away from their device')
@@ -338,7 +354,7 @@ test('a running chat hears of the away at its next request', async ($, on) => {
   const { session } = engine(on)
   await start($)
   await $.session.state({ status: 'busy' })
-  await $.command.run({ command: 'away', args: '20m' })
+  await $.command.run({ command: 'afk', args: '20m' })
 
   const notes = session.appended().map(row => JSON.stringify(row.message.content))
   expect(notes.some(note => note.includes('stepped away from their device'))).toBe(true)
@@ -486,7 +502,7 @@ test('the label options sit unframed in one column', async ($, on) => {
 test('a half-written shared file does not reset the status', async ($, on) => {
   const { clock, world } = engine(on)
   await start($)
-  await $.command.run({ command: 'away', args: '30m' })
+  await $.command.run({ command: 'afk', args: '30m' })
   world.files.set(BOARD, { text: '{"presence": {"sta', version: 1000 })
   await clock.advance(3_000)
 
@@ -497,7 +513,7 @@ test('a half-written shared file does not reset the status', async ($, on) => {
 test('the model can queue items while away, and they come back when the person returns', async ($, on) => {
   const { clock, world } = engine(on)
   await start($)
-  await $.command.run({ command: 'away', args: '30m' })
+  await $.command.run({ command: 'afk', args: '30m' })
 
   const queued = await $.tool.call({
     tool: 'mcp__presence__queue_for_user',
@@ -518,7 +534,7 @@ test('away responses: Default by default, a profile per chat, and a chat-only re
   expect(shown.text).toContain('"Default"')
 
   await $.command.run({ command: 'presence', args: 'response use Pause' })
-  await $.command.run({ command: 'away', args: '30m' })
+  await $.command.run({ command: 'afk', args: '30m' })
   await $.prompt.submit({ text: 'Keep going on the parser.' })
   expect(world.contexts.at(-1)?.join('\n')).toContain('("Pause")')
 
@@ -599,7 +615,7 @@ test('the side panel has an Away responses tab with the settings and description
 test('the label draws its fullest state on every app: away, a timer, several held', async ($, on) => {
   engine(on)
   await start($)
-  await $.command.run({ command: 'away', args: '45m' })
+  await $.command.run({ command: 'afk', args: '45m' })
   for (const command of ['npm install', 'git push', 'rm -rf build', 'docker compose up']) {
     await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command } })
   }
@@ -631,7 +647,7 @@ test('the label draws its fullest state on every app: away, a timer, several hel
 test('the desktop label ticks its countdown every second; a phone shows minutes', async ($, on) => {
   engine(on)
   await start($)
-  await $.command.run({ command: 'away', args: '30m' })
+  await $.command.run({ command: 'afk', args: '30m' })
   const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
   expect(await band.find({ type: 'Text', text: /30:00 left/, in: 'band-countdown' })).toBeDefined()
   await band.advance(1_000)
@@ -684,7 +700,7 @@ test('stepping away with a prompt on screen holds it, and Claude carries on', as
   await $.turn.start({ turnId: 'turn-2', text: 'Clean up.' } as never)
   await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'rm -rf dist' } })
   await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' } as never)
-  await $.command.run({ command: 'away', args: '30m' })
+  await $.command.run({ command: 'afk', args: '30m' })
   await clock.advance(1_000)
   expect(world.aborted).toEqual(['turn-2'])
   expect(world.submitted.at(-1)).toContain('stepped away while this was waiting')
@@ -694,7 +710,7 @@ test('stepping away with a prompt on screen holds it, and Claude carries on', as
 test('a chat that finishes while the person is away sends one notification', async ($, on) => {
   const { world } = engine(on)
   await start($)
-  await $.command.run({ command: 'away', args: '' })
+  await $.command.run({ command: 'afk', args: '' })
   await $.turn.start({ turnId: 'turn-3', text: 'Fix the tests.' } as never)
   await $.turn.complete({
     turnId: 'turn-3',
@@ -709,7 +725,7 @@ test('a chat that finishes while the person is away sends one notification', asy
 test('the same request held twice is listed once, counted', async ($, on) => {
   engine(on)
   await start($)
-  await $.command.run({ command: 'away', args: '' })
+  await $.command.run({ command: 'afk', args: '' })
   for (let time = 0; time < 2; time += 1) {
     await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'npm test' } })
   }
@@ -721,7 +737,7 @@ test('the same request held twice is listed once, counted', async ($, on) => {
 test('the away budget stops a chat after its actions', { options: { away_action_limit: 2 } }, async ($, on) => {
   const { world } = engine(on)
   await start($)
-  await $.command.run({ command: 'away', args: '' })
+  await $.command.run({ command: 'afk', args: '' })
   const verdicts = []
   for (const file of ['a.ts', 'b.ts', 'c.ts']) {
     verdicts.push(await $.tool.check({ tool: 'Read', input: { file_path: file } } as never))
@@ -798,7 +814,7 @@ test(
   async ($, on) => {
     const { world } = engine(on, 'terminal')
     await start($, 'terminal')
-    await $.command.run({ command: 'away', args: '20m' })
+    await $.command.run({ command: 'afk', args: '20m' })
     const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
     expect(await band.find({ key: 'band-back' })).toBeUndefined()
     await band.unmount()
@@ -814,8 +830,8 @@ test('/afk switches between away and back, and /presence shortcut binds it to ct
   expect((await $.command.run({ command: 'afk', args: '' })).text).toContain('Welcome back')
 
   const bound = await $.command.run({ command: 'presence', args: 'shortcut' })
-  expect(bound.text).toContain('ctrl+x a now switches you')
+  expect(bound.text).toContain('ctrl+x a now runs /afk')
   const file = world.files.get('C:\\Users\\tester\\.claude\\keybindings.json')?.text ?? ''
   expect(JSON.parse(file).bindings).toEqual([{ context: 'Chat', bindings: { 'ctrl+x a': 'command:afk' } }])
-  expect((await $.command.run({ command: 'presence', args: 'shortcut' })).text).toContain('already switches')
+  expect((await $.command.run({ command: 'presence', args: 'shortcut' })).text).toContain('ctrl+x a now runs /afk')
 })

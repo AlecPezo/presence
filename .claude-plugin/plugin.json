@@ -1,6 +1,6 @@
 {
   "name": "presence",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "Tell Claude when you're away from your device. Permission prompts and questions are held instead of left waiting, Claude keeps working on everything else by an away response you choose, and every running chat on this machine shares one status. Works in the desktop app, the terminal, VS Code and on your phone, with a live countdown, auto-away, working hours, an away budget and one-key /afk.",
   "license": "LicenseRef-Proprietary",
   "types": "./types/index.d.ts",
@@ -10,14 +10,6 @@
       "title": "Auto-away after (minutes)",
       "description": "When a permission prompt or question waits this long with no answer, you're marked away and Claude carries on with your away response. 0 turns it off.",
       "default": 10,
-      "min": 0,
-      "max": 240
-    },
-    "auto_back_minutes": {
-      "type": "number",
-      "title": "Back when I type after (minutes)",
-      "description": "Typing a message at least this long after stepping away marks you back. 0 turns it off.",
-      "default": 3,
       "min": 0,
       "max": 240
     },

@@ -2,8 +2,6 @@ import type { HeldKind, HeldRecord, HeldRequest, Presence, Told } from '../types
 
 export const MINUTE = 60_000
 
-/** Seven days: the longest away the timer takes. */
-const MAX_MINUTES = 7 * 24 * 60
 
 export const DEFAULT_PRESENCE: Presence = {
   status: 'here',
@@ -213,34 +211,44 @@ export const parseProfile = (typed: string): { name: string; text: string } | un
 export const isSamePresence = (a: Presence, b: Presence): boolean =>
   a.status === b.status && a.since === b.since && a.until === b.until && a.rev === b.rev && a.by === b.by
 
-const NO_TIMER = /^(no ?timer|none|open|off|indefinite(ly)?|until (i'?m |i am )?back|∞)$/
 const UNIT = /(\d+(?:\.\d+)?)\s*(hours|hour|hrs|hr|h|minutes|minute|mins|min|m)(?![a-z])/g
+/** Words around a time that say nothing about it: `away from 2hours 30m`, `for 1 hour`. */
+const FILLER =
+  /\b(away|afk|from|for|in|about|around|roughly|and|be|back|gone|i'?m|im|i|will|out|no ?timer|none|open|off|until|indefinite(ly)?)\b|[,.∞]/g
 
 /**
- * Minutes for `30`, `30m`, `1h`, `1h30m`, `1.5h`, `90 min`, `2 hours`; null
- * for no timer (empty, `no timer`, `until back`); undefined when unreadable.
+ * Minutes as typed, before the cap: `30` (a bare number is minutes), `30m`,
+ * `1h`, `2hours 30m`, `1.5h`, `90 min`, `away from 2hours 30m`; null for no
+ * time at all (empty, `away`, `no timer`); undefined when unreadable.
  */
-export const parseDuration = (text: string): number | null | undefined => {
+export const typedMinutes = (text: string): number | null | undefined => {
   const typed = text.trim().toLowerCase()
-  if (typed === '' || NO_TIMER.test(typed)) {
-    return null
-  }
-  if (/^\d+(\.\d+)?$/.test(typed)) {
-    return toMinutes(Number(typed))
-  }
   let total = 0
   let isRead = false
   for (const match of typed.matchAll(UNIT)) {
     total += Number(match[1] ?? 0) * ((match[2] ?? '').startsWith('h') ? 60 : 1)
     isRead = true
   }
-  const rest = typed.replace(UNIT, '').replace(/\band\b/g, '').replace(/[\s,]+/g, '')
+  const rest = typed.replace(UNIT, ' ').replace(FILLER, ' ').trim()
+  if (!isRead && /^\d+(\.\d+)?$/.test(rest)) {
+    return Number(rest) > 0 ? Math.max(1, Math.round(Number(rest))) : undefined
+  }
+  if (rest !== '') {
+    return undefined
+  }
 
-  return isRead && rest === '' ? toMinutes(total) : undefined
+  return isRead ? (total > 0 ? Math.max(1, Math.round(total)) : undefined) : null
 }
 
-const toMinutes = (minutes: number): number | undefined =>
-  minutes > 0 ? Math.min(Math.max(1, Math.round(minutes)), MAX_MINUTES) : undefined
+/** The longest away timer: 48 hours. The smallest step is a minute. */
+export const MAX_AWAY_MINUTES = 48 * 60
+
+/** {@link typedMinutes}, capped at 48 hours. */
+export const parseDuration = (text: string): number | null | undefined => {
+  const minutes = typedMinutes(text)
+
+  return typeof minutes === 'number' ? Math.min(minutes, MAX_AWAY_MINUTES) : minutes
+}
 
 /** `2:40 PM` in the person's own time zone. */
 export const formatClock = (ms: number): string => {
@@ -344,13 +352,17 @@ export const statusSentence = (p: Presence, now: number): string => {
     return `You are marked away since ${formatClock(p.since)}, with no timer.`
   }
 
-  return `You are marked away until about ${formatClock(p.until)} (${formatSpan(Math.max(1, Math.ceil((p.until - now) / MINUTE)))} left).`
+  return p.until <= now
+    ? `You are marked away. You expected to be back around ${formatClock(p.until)}; run /back when you are.`
+    : `You are marked away until about ${formatClock(p.until)} (${formatSpan(Math.max(1, Math.ceil((p.until - now) / MINUTE)))} left).`
 }
 
 const backBy = (p: Presence, now: number): string =>
   p.until === null
     ? 'no return time set'
-    : `expected back around ${formatClock(p.until)}, ${roughLeft(p.until - now)} from now`
+    : p.until <= now
+      ? `expected back around ${formatClock(p.until)}, a time that has passed; still away until they say they are back`
+      : `expected back around ${formatClock(p.until)}, ${roughLeft(p.until - now)} from now`
 
 const QUEUE_HINT =
   'To leave them a question, decision, approval or review, call the queue_for_user tool: it is shown to them, and handed back to you, as soon as they return.'
