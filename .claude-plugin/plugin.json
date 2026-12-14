@@ -1,0 +1,70 @@
+{
+  "name": "presence",
+  "version": "0.9.12",
+  "description": "Marks if you're away and queues tasks needing your response, then prompts you with them once you've returned. Claude keeps working meanwhile, and your status is automatically synced across all chats. Lightweight: it will not affect performance, and takes about 190 KB installed, under 300 KB with a full log. Private: everything stays on your computer. Works in the desktop app, any terminal, VS Code and on your phone.",
+  "author": {
+    "name": "E. Norm. Usdix"
+  },
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "auto_away_minutes": {
+      "type": "number",
+      "title": "Auto-away after (minutes)",
+      "description": "When a permission prompt or question waits this long with no answer, you're marked away and Claude carries on with your away response. 0 turns it off.",
+      "default": 10,
+      "min": 0,
+      "max": 240
+    },
+    "working_hours": {
+      "type": "string",
+      "title": "Working hours",
+      "description": "Away outside these hours, for example Mon-Fri 9:00-18:00 or 9am-5:30pm. Leave empty to turn it off.",
+      "default": ""
+    },
+    "notifications": {
+      "type": "boolean",
+      "title": "Notifications",
+      "description": "Notify you when a request is held, a chat waits on you, or your away time ends.",
+      "default": true
+    },
+    "notify_when_finished": {
+      "type": "boolean",
+      "title": "Notify when a chat finishes while I'm away",
+      "description": "One notification with a one-line summary when a chat completes its work while you're away.",
+      "default": true
+    },
+    "away_action_limit": {
+      "type": "number",
+      "title": "Away budget (actions)",
+      "description": "Stop a chat after this many actions (tool calls) while you're away, to cap usage. 0 means no limit.",
+      "default": 0,
+      "min": 0,
+      "max": 10000
+    },
+    "terminal_line": {
+      "type": "boolean",
+      "title": "Terminal status line",
+      "description": "In a terminal, show one line above the prompt while you're away or requests wait.",
+      "default": true
+    },
+    "sync_folder": {
+      "type": "string",
+      "title": "Sync across computers (folder)",
+      "description": "A folder your cloud drive syncs (OneDrive, Dropbox, iCloud Drive, Google Drive). Set the same folder on each computer and your status follows you. Leave empty for this computer only.",
+      "default": ""
+    },
+    "away_command": {
+      "type": "string",
+      "title": "Away commands",
+      "description": "The names that mark you away, without the slash, separated by commas. Default: afk, away (so /afk 2h 30m and /away 2h 30m both work).",
+      "default": "afk, away"
+    },
+    "back_command": {
+      "type": "string",
+      "title": "Back command",
+      "description": "The command that marks you back (without the slash). Default: back, as in /back.",
+      "default": "back"
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "presence-plugin",
+  "description": "Presence for Claude Code: marks if you're away and queues tasks needing your response to prompt once you've returned.",
+  "owner": {
+    "name": "E. Norm. Usdix"
+  },
+  "plugins": [
+    {
+      "name": "presence",
+      "source": "./"
+    }
+  ]
+}

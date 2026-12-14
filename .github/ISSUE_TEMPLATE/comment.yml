@@ -1,0 +1,10 @@
+name: "Feedback: comment"
+description: Anything else you'd like to say about Presence.
+labels: [comment]
+body:
+  - type: textarea
+    id: comment
+    attributes:
+      label: Your comment
+    validations:
+      required: true
